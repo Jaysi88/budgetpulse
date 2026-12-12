@@ -1,14 +1,38 @@
-# BudgetPulse+ (personal budget calendar PWA)
+# CrewPulse
 
-Offline-first, no backend, no accounts. All data stays in the browser (localStorage).
+Offline-first personal budget calendar. No backend and no accounts. Everything stays in the browser (`localStorage`). The name, short name and tagline live in `config.js` (`APP`). Change them there; the page title, header, export filenames and service-worker cache name all read that constant. `manifest.webmanifest` is the first-visit copy of `appManifest()` (the service worker also builds the manifest from `APP`).
 
-Features: projected-balance calendar, multi-currency (own exchange rates incl. MMK), family remittance log,
-borrow/lend tracker with partial repayments, crypto portfolio + DCA (CoinGecko prices, cached), reports,
-rule-based coach and an optional "Ask AI" chat (bring your own key).
+The visible name is **CrewPulse**. Saved data still uses the existing `budgetpulse.*` storage keys, so a rename does not wipe a phone that already has data.
 
-- Hosted on GitHub Pages (static). Open once online; it then works offline. Install via Chrome menu -> Install app.
-- Local test: `python3 -m http.server 8765` then open http://localhost:8765
-- All URLs are relative, so it works under a sub-path such as `/budgetpulse/`.
-- AI coach: Settings -> AI coach. Default: xAI `https://api.x.ai/v1/chat/completions`, model `grok-4.7`, or any OpenAI-compatible base URL + model. The key lives only in localStorage (`budgetpulse.ai`) and is never exported or committed.
-- Files: `app.js` (budget, people, coach, settings), `crypto.js` (crypto module), `sw.js` (service worker; bump `CACHE` on every release).
-- Not financial advice.
+## Features
+
+- Colour-coded calendar of the projected balance, plus a smaller free-to-spend figure on each day
+- Cleared balance today, next to free to spend (balance after upcoming bills and remittances until the next payday)
+- Repeating bills and paydays
+- Family remittance log and borrow/lend tracker
+- What-if sandbox (not saved, does not change real entries)
+- Payday split across bills, remittance, savings goals and crypto DCA
+- Repeating edits: this one only, this and future, or all future from a date — past days stay as they were
+- Bank CSV import with column mapping, common dates, and duplicate flags
+- Backup and restore (merge or replace), with a reminder if there has been no backup for 30 days
+- Multi-currency (USD, SGD, MYR, AED, MMK) with your own rates
+- Goals, crypto portfolio and DCA, rule-based coach, optional AI chat
+- Works offline after the first online load, including when the site is hosted in a sub-path such as `/crewpulse/`
+
+## Run locally
+
+```bash
+python3 -m http.server 8765
+```
+
+Open http://localhost:8765 . For a sub-path, serve the parent folder and open `/crewpulse/` (or whatever the directory is named). All asset URLs, the manifest `start_url` / `scope`, and the service worker registration are relative.
+
+```bash
+node tests/logic.test.js
+```
+
+## AI coach
+
+Settings → AI coach. Default: xAI `https://api.x.ai/v1/chat/completions`, model `grok-4.7`, or any OpenAI-compatible base URL and model. The key lives only in `localStorage` (`budgetpulse.ai`) and is never exported.
+
+Not financial advice.

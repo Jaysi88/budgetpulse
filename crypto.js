@@ -1,5 +1,5 @@
 'use strict';
-/* BudgetPulse+ crypto module: holdings, trades, DCA plans, target allocation,
+/* CrewPulse crypto module: holdings, trades, DCA plans, target allocation,
    CoinGecko prices (cached, optional) and value snapshots.
    Loaded before app.js. Only function declarations / constants at top level:
    everything that touches app state runs later, after app.js has loaded. */
