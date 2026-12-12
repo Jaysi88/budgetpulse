@@ -4,11 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
 <meta name="theme-color" content="#180b3e">
-<meta name="description" content="Offline-first budget calendar with projected daily balances.">
+<meta name="description" content="">
+<meta name="apple-mobile-web-app-title" content="">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<title>BudgetPulse+</title>
+<title></title>
+<script src="config.js"></script>
+<script>document.title = APP.name; document.querySelector('meta[name="description"]').content = APP.tagline; document.querySelector('meta[name="apple-mobile-web-app-title"]').content = APP.shortName;</script>
 <script>if(/Android/i.test(navigator.userAgent))document.documentElement.classList.add("lowfx")</script>
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,9 +19,10 @@
 <div class="bg" aria-hidden="true"></div>
 <div id="app" class="app">
   <header class="top">
-    <div class="brand"><span class="logo">◔</span><div><h1>BudgetPulse<span class="plus">+</span></h1><small id="subtitle">Personal budget calendar</small></div></div>
+    <div class="brand"><span class="logo">◔</span><div><h1 id="appName"></h1><small id="subtitle"></small></div></div>
     <div id="netbadge" class="badge" hidden>Offline</div>
   </header>
+  <script>document.getElementById('appName').textContent = APP.name; document.getElementById('subtitle').textContent = APP.tagline;</script>
   <main id="view"></main>
 </div>
 <button id="fab" class="fab" data-a="fabadd" aria-label="Add transaction">+</button>
@@ -31,7 +35,9 @@
 </nav>
 <div id="sheetRoot"></div>
 <div id="toast" class="toast" role="status"></div>
+<script src="logic.js"></script>
 <script src="crypto.js"></script>
+<script src="tools.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

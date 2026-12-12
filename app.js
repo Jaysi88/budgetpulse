@@ -1,18 +1,9 @@
 'use strict';
-/* BudgetPulse+ — offline-first budget calendar. No libraries, no backend. */
+/* CrewPulse — offline-first budget calendar. No libraries, no backend.
+   Date helpers and projection math live in logic.js. Storage keys stay budgetpulse.* so existing phones keep their data. */
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const pad = n => String(n).padStart(2, '0');
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-const DAY = 86400000;
-
-/* ---------- dates (day numbers = days since epoch, UTC based, timezone safe) ---------- */
-const pd = s => { const [y, m, d] = s.split('-').map(Number); return Date.UTC(y, m - 1, d) / DAY; };
-const ymd = n => { const d = new Date(n * DAY); return { y: d.getUTCFullYear(), m: d.getUTCMonth(), d: d.getUTCDate(), w: d.getUTCDay() }; };
-const fd = n => { const o = ymd(n); return `${o.y}-${pad(o.m + 1)}-${pad(o.d)}`; };
-const dim = (y, m) => new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
-const dayNum = (y, m, d) => Date.UTC(y, m, d) / DAY;
-const todayN = () => { const d = new Date(); return dayNum(d.getFullYear(), d.getMonth(), d.getDate()); };
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const fmtDate = n => new Date(n * DAY).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
 const rel = n => { const t = todayN(), k = n - t; return k === 0 ? 'today' : k === 1 ? 'tomorrow' : k === -1 ? 'yesterday' : k > 0 ? `in ${k} days` : `${-k} days ago`; };
@@ -106,6 +97,7 @@ function migrate(st) {
   st.crypto = Object.assign(cryptoDefaults(), st.crypto || {});
   st.people = st.people && st.people.length ? st.people : ['Mother', 'Father'];
   st.meta = st.meta || { demo: false, created: Date.now() };
+  if (!st.meta.created) st.meta.created = Date.now();
   return st;
 }
 function load() {
@@ -136,41 +128,26 @@ const fmtTx = t => fmtBoth(t.amount, txCur(t));
 const remaining = i => i.paid ? 0 : Math.max(0, i.amount - (i.payments || []).reduce((s, p) => s + p.amount, 0));
 const fmtDay = d => new Date(d + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
-/* ---------- projection engine ---------- */
-function occurrences(t, from, to) {
-  const start = pd(t.date), out = [];
-  const end = t.rec && t.rec.end ? Math.min(to, pd(t.rec.end)) : to;
-  if (!t.rec) { if (start >= from && start <= to) out.push(start); }
-  else {
-    const f = t.rec.freq;
-    if (f === 'daily' || f === 'weekly' || f === 'biweekly') {
-      const step = f === 'daily' ? 1 : f === 'weekly' ? 7 : 14;
-      let n = start < from ? start + Math.ceil((from - start) / step) * step : start;
-      for (; n <= end; n += step) out.push(n);
-    } else {
-      const s = ymd(start), stepM = f === 'monthly' ? 1 : 12, sm = s.y * 12 + s.m, fm = ymd(from), fmm = fm.y * 12 + fm.m;
-      let k = 0; if (fmm > sm) k = Math.max(0, Math.floor((fmm - sm) / stepM) * stepM - stepM);
-      for (; ; k += stepM) {
-        const mm = sm + k, y = Math.floor(mm / 12), m = mm % 12, n = dayNum(y, m, Math.min(s.d, dim(y, m)));
-        if (n > end) break; if (n >= from && n >= start) out.push(n);
-      }
-    }
-  }
-  return t.skip && t.skip.length ? out.filter(n => !t.skip.includes(fd(n))) : out;
+/* ---------- projection engine (math is in logic.js) ---------- */
+function forecast(ids, from, to, extra) {
+  const accounts = state.accounts.filter(a => ids.includes(a.id));
+  const tx = extra && extra.length ? state.tx.concat(extra) : state.tx;
+  const curOf = t => t.cur || (accOf(t.acc) || {}).cur || disp();
+  const mag = t => conv((+t.amount || 0) + (+t.fee || 0), curOf(t));
+  return cashForecast({
+    accounts, tx, from, to,
+    openingValue: a => conv(+a.opening || 0, a.cur),
+    signedValue: t => (t.type === 'income' ? 1 : -1) * mag(t),
+    reservedValue: t => (t.type === 'expense' && (t.cat === 'remit' || t.cat === 'housing' || t.cat === 'bills' || t.cat === 'phone' || t.cat === 'debt')) ? mag(t) : 0,
+    isSalary: t => t.type === 'income' && t.cat === 'salary',
+    isIncome: t => t.type === 'income'
+  });
 }
+function series(ids, from, to, extra) { return forecast(ids, from, to, extra).balance; }
 function eventsIn(from, to, ids) {
   const out = [];
   for (const t of state.tx) { if (ids && !ids.includes(t.acc)) continue; for (const n of occurrences(t, from, to)) out.push({ n, t }); }
   return out.sort((a, b) => a.n - b.n);
-}
-function series(ids, from, to) {
-  const out = new Array(to - from + 1).fill(0);
-  for (const a of state.accounts.filter(a => ids.includes(a.id))) {
-    const od = pd(a.openingDate); let run = conv(a.opening, a.cur); const delta = new Map();
-    for (const e of eventsIn(od, to, [a.id])) { const s = signed(e.t); if (e.n < from) run += s; else delta.set(e.n, (delta.get(e.n) || 0) + s); }
-    for (let d = from; d <= to; d++) { run += delta.get(d) || 0; out[d - from] += run; }
-  }
-  return out;
 }
 const status = b => { const th = getThr(); return b < th ? 'r' : b < th * 1.25 ? 'a' : 'g'; };
 function monthTotals(ids, y, m) {
@@ -184,7 +161,7 @@ function monthTotals(ids, y, m) {
 const allIds = () => state.accounts.map(a => a.id);
 
 /* ---------- UI state ---------- */
-const ui = { tab: 'home', acc: 'all', y: 0, m: 0, ry: 0, rm: 0, coach: 'insights', busy: false, ptab: 'family', person: 'all', histN: 12 };
+const ui = { tab: 'home', acc: 'all', y: 0, m: 0, ry: 0, rm: 0, coach: 'insights', busy: false, ptab: 'family', person: 'all', histN: 12, screen: null, whatIf: [], wifForm: null, allocDraft: null, csv: null, pendingBackup: null };
 { const t = ymd(todayN()); ui.y = ui.ry = t.y; ui.m = ui.rm = t.m; }
 const curIds = () => ui.acc === 'all' ? allIds() : [ui.acc];
 const accName = id => (state.accounts.find(a => a.id === id) || { name: '?' }).name;
@@ -219,8 +196,8 @@ function viewHome() {
   const ids = curIds(), t = todayN(), thr = getThr();
   const first = dayNum(ui.y, ui.m, 1), dm = dim(ui.y, ui.m);
   const gs = first - ((ymd(first).w + 6) % 7), rows = Math.ceil((first - gs + dm) / 7), ge = gs + rows * 7 - 1;
-  const from = Math.min(gs, t), to = Math.max(ge, t + 365), ser = series(ids, from, to), bal = n => ser[n - from];
-  const cur = bal(t);
+  const from = Math.min(gs, t), to = Math.max(ge, t + 400), fc = forecast(ids, from, to), bal = n => fc.balance[n - from], free = n => fc.free(n);
+  const cur = bal(t), freeNow = free(t), pay = fc.payday(t);
   let dip = null; for (let d = t; d <= t + 365; d++) if (bal(d) < thr) { dip = d; break; }
   const o = ymd(t), eom = bal(dayNum(o.y, o.m, dim(o.y, o.m)));
   let warn;
@@ -235,16 +212,20 @@ function viewHome() {
   let cells = '';
   for (let n = gs; n <= ge; n++) {
     const od = ymd(n), inM = od.m === ui.m && od.y === ui.y, evs = eventsIn(n, n, ids), hasI = evs.some(e => e.t.type === 'income'), hasE = evs.some(e => e.t.type === 'expense'), hasQ = iouDueOn(n).length > 0;
-    cells += `<button class="day ${status(bal(n))} ${inM ? '' : 'out'} ${n === t ? 'today' : ''} ${n < t ? 'past' : ''}" data-a="day" data-n="${n}" aria-label="${fmtDate(n)} balance ${Math.round(bal(n))}"><span class="n">${od.d}</span><span class="b">${short(bal(n))}</span><span class="dots">${hasI ? '<i class="dot i"></i>' : ''}${hasE ? '<i class="dot e"></i>' : ''}${hasQ ? '<i class="dot q"></i>' : ''}</span></button>`;
+    cells += `<button class="day ${status(bal(n))} ${inM ? '' : 'out'} ${n === t ? 'today' : ''} ${n < t ? 'past' : ''}" data-a="day" data-n="${n}" aria-label="${fmtDate(n)} projected ${Math.round(bal(n))}, free to spend ${Math.round(free(n))}"><span class="n">${od.d}</span><span class="b">${short(bal(n))}</span><span class="f">${short(free(n))}</span><span class="dots">${hasI ? '<i class="dot i"></i>' : ''}${hasE ? '<i class="dot e"></i>' : ''}${hasQ ? '<i class="dot q"></i>' : ''}</span></button>`;
   }
   const accChips = `<div class="chips"><button class="chip ${ui.acc === 'all' ? 'on' : ''}" data-a="acc" data-id="all">All accounts</button>${state.accounts.map(a => `<button class="chip ${ui.acc === a.id ? 'on' : ''}" data-a="acc" data-id="${a.id}">${esc(a.name)}${a.cur !== disp() ? ' · ' + a.cur : ''}</button>`).join('')}</div>`;
   const demo = state.meta.demo ? `<div class="demo"><span>🧪 <b>Demo data</b> — sample numbers, not yours.</span><button class="btn sm danger" data-a="cleardemo">Clear demo data</button></div>` : '';
+  const backup = backupIsDue(state.meta, t, Date.now()) ? `<div class="warn amber">💾 <div><b>No backup in the last 30 days.</b> Save a copy in case this browser is cleared.<div class="row wrap" style="margin-top:8px"><button class="btn sm primary" data-a="expjson">Save backup</button><button class="btn sm" data-a="backuplater">Later</button></div></div></div>` : '';
   const sel = ui.acc !== 'all' ? accOf(ui.acc) : null, native = sel && sel.cur !== disp() ? ` · ${fmt(conv(cur, disp(), sel.cur), undefined, sel.cur)}` : '';
-  return `${demo}${accChips}${banner}
-  <div class="glass"><div class="row between"><span class="muted small">Current balance · ${ui.acc === 'all' ? 'All accounts' : esc(accName(ui.acc))}</span><button class="chip" style="padding:4px 10px;font-size:12px" data-a="setthr">Limit ${fmt(thr)} ✎</button></div>
-  <div class="bal ${cur < thr ? 'neg' : ''}">${fmt(cur, 2)}</div><div class="small muted">End of ${MONTHS[o.m]} projected: <b>${fmt(eom)}</b>${native}</div>${warn}</div>
+  const payLine = pay ? `Free to spend subtracts bills and remittances until payday · ${fmtDate(pay)} (${rel(pay)})` : 'No payday on the calendar · free to spend subtracts bills and remittances for 30 days';
+  return `${demo}${backup}${accChips}${banner}
+  <div class="glass"><div class="row between"><span class="muted small">Cleared today · ${ui.acc === 'all' ? 'All accounts' : esc(accName(ui.acc))}</span><button class="chip" style="padding:4px 10px;font-size:12px" data-a="setthr">Limit ${fmt(thr)} ✎</button></div>
+  <div class="split2"><div><div class="bal ${cur < thr ? 'neg' : ''}">${fmt(cur, 2)}</div><div class="small muted">In your accounts</div></div><div><div class="bal ${freeNow < 0 ? 'neg' : ''}">${fmt(freeNow, 2)}</div><div class="small muted">Free to spend</div></div></div>
+  <div class="small muted">${payLine}</div><div class="small muted">End of ${MONTHS[o.m]} projected: <b>${fmt(eom)}</b>${native}</div>${warn}</div>
+  <div class="tools"><button class="btn" data-a="screen" data-s="whatif">🧪 What-if</button><button class="btn" data-a="screen" data-s="alloc">💸 Split payday</button></div>
   ${netWorthCard()}
-  <div class="glass"><div class="cal-head"><button data-a="mprev" aria-label="Previous month">‹</button><div style="text-align:center"><b style="font-size:17px">${MONTHS[ui.m]} ${ui.y}</b><div class="small muted">Projected balance at end of each day (${disp()})</div></div><button data-a="mnext" aria-label="Next month">›</button></div>
+  <div class="glass"><div class="cal-head"><button data-a="mprev" aria-label="Previous month">‹</button><div style="text-align:center"><b style="font-size:17px">${MONTHS[ui.m]} ${ui.y}</b><div class="small muted">Top: projected · smaller: free to spend (${disp()})</div></div><button data-a="mnext" aria-label="Next month">›</button></div>
   <div class="dow">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(d => `<div>${d}</div>`).join('')}</div><div class="grid">${cells}</div>
   <div class="legend"><span><i style="background:#3ddc97"></i>Safe</span><span><i style="background:#ffc24b"></i>Near limit</span><span><i style="background:#ff5d7a"></i>Below limit</span><span><i class="dot i" style="display:inline-block;margin-right:4px"></i>Income</span><span><i class="dot e" style="display:inline-block;margin-right:4px"></i>Expense</span><span><i class="dot q" style="display:inline-block;margin-right:4px"></i>IOU due</span></div>
   ${(ui.y !== o.y || ui.m !== o.m) ? `<button class="btn sm block" style="margin-top:10px" data-a="gotoday">Back to today</button>` : ''}</div>`;
@@ -264,9 +245,12 @@ function iouDueRow(i) {
   return `<div class="item"><div class="ei">🤝</div><div class="grow"><div class="t">${i.dir === 'owed' ? esc(i.who) + ' owes you' : 'You owe ' + esc(i.who)}</div><div class="s">IOU due · remaining ${fmtBoth(remaining(i), i.cur)}</div></div><button class="btn sm" data-a="pay" data-id="${i.id}">Record payment</button></div>`;
 }
 function openDay(n) {
-  ui.dayOpen = n; const ids = curIds(), evs = eventsIn(n, n, ids), b = series(ids, n, n)[0], st = status(b), dues = iouDueOn(n);
+  ui.dayOpen = n; const ids = curIds(), evs = eventsIn(n, n, ids), fc = forecast(ids, n, n + 400), b = fc.balance[0], fr = fc.free(n), pay = fc.payday(n), st = status(b), dues = iouDueOn(n);
   const inc = evs.filter(e => e.t.type === 'income').reduce((s, e) => s + dAmt(e.t), 0), exp = evs.filter(e => e.t.type === 'expense').reduce((s, e) => s + dAmt(e.t), 0);
-  sheet(`<div class="row between"><div><h2 style="margin:0">${fmtDate(n)}${n === todayN() ? ' · Today' : ''}</h2><div class="small muted">End-of-day balance</div></div><div style="text-align:right"><b style="font-size:20px" class="${st === 'r' ? 'neg' : st === 'g' ? 'pos' : ''}" id="dayBal">${fmt(b, 2)}</b><div class="small muted">${st === 'r' ? 'below limit' : st === 'a' ? 'near limit' : 'safe'}</div></div></div>
+  const balLabel = n < todayN() ? 'Balance that day' : n === todayN() ? 'Cleared' : 'Projected';
+  const freeNote = pay ? `until ${fmtDate(pay)}` : 'next 30 days';
+  sheet(`<div class="row between"><div><h2 style="margin:0">${fmtDate(n)}${n === todayN() ? ' · Today' : ''}</h2><div class="small muted">${balLabel}</div></div><div style="text-align:right"><b style="font-size:20px" class="${st === 'r' ? 'neg' : st === 'g' ? 'pos' : ''}" id="dayBal">${fmt(b, 2)}</b><div class="small muted">${st === 'r' ? 'below limit' : st === 'a' ? 'near limit' : 'safe'}</div></div></div>
+  <div class="split2" style="margin-top:8px"><div><div class="small muted">Free to spend</div><b class="${fr < 0 ? 'neg' : ''}">${fmt(fr, 2)}</b></div><div><div class="small muted">Bills &amp; remittances</div><b class="small">${esc(freeNote)}</b></div></div>
   <div class="small muted" style="margin:6px 0">${evs.length ? `In ${fmt(inc)} · Out ${fmt(exp)}` : 'No bills or income this day.'}</div>
   <div id="dayItems">${evs.map(e => itemRow(e, { edit: true })).join('')}</div>
   ${dues.length ? `<h3 style="margin-top:10px">IOUs due</h3><div id="dayIous">${dues.map(iouDueRow).join('')}</div>` : ''}
@@ -282,12 +266,65 @@ let fctx = {};
 const curOpts = sel => CURS.map(c => `<option ${c === sel ? 'selected' : ''}>${c}</option>`).join('');
 const FREQ_SHORT = { monthly: 'Monthly', biweekly: 'Every 2 weeks', weekly: 'Weekly' };
 function catGrid(type, sel) { return catsOf(type).filter(k => k !== 'remit' || sel === 'remit').map(k => `<button type="button" class="${k === sel ? 'on' : ''}" data-a="pickcat" data-k="${k}"><span>${CATS[k].e}</span>${CATS[k].l}</button>`).join(''); }
+function beginEdit(id, n) { fctx = {}; openTx({ id, n }); }
+function openScope(mode, t, occ) {
+  const today = todayN(), past = !(occ >= today);
+  sheet(`<h2>${mode === 'delete' ? 'Delete' : 'Change'} repeating item</h2>
+    <p class="muted">${esc(titleOf(t))} · ${fmtDate(occ)}. Past days stay in your history.</p>
+    <div style="display:grid;gap:8px">
+      <button type="button" class="btn" data-a="scopedo" data-mode="${mode}" data-s="one" data-id="${t.id}" data-n="${occ}" ${past ? 'disabled' : ''}>This one only</button>
+      <button type="button" class="btn" data-a="scopedo" data-mode="${mode}" data-s="future" data-id="${t.id}" data-n="${occ}">${past ? 'From today forward' : 'This and future'}</button>
+      <button type="button" class="btn" data-a="scopefrom">All future from a date</button>
+      <div id="scopeFrom" hidden>
+        <label class="f">From this date</label>
+        <input type="date" id="scopeDate" min="${fd(today)}" value="${fd(Math.max(occ, today))}">
+        <button type="button" class="btn primary block" style="margin-top:8px" data-a="scopedo" data-mode="${mode}" data-s="fromgo" data-id="${t.id}" data-n="${occ}">Continue</button>
+      </div>
+      <button type="button" class="btn" data-a="back">Cancel</button>
+    </div>`);
+}
+function applyScope(d) {
+  const t = state.tx.find(x => x.id === d.id); if (!t) return;
+  const occ = +d.n;
+  let scope = d.s, fromDate = '';
+  if (scope === 'fromgo') { fromDate = ($('#scopeDate') && $('#scopeDate').value) || ''; if (!fromDate) return toast('Pick a date'); scope = 'from'; }
+  if (d.mode === 'delete') {
+    const res = applyRecurDelete(state.tx, { id: t.id, occ, scope, fromDate, today: todayN() });
+    if (res.error) return toast(res.error);
+    state.tx = res.tx;
+    toast(scope === 'one' ? 'Removed that day' : 'Future repeats updated');
+    changed();
+    return;
+  }
+  fctx = { scope, occ, fromDate: fromDate || fd(Math.max(occ, todayN())), id: t.id };
+  if (t.remit) openRemit({ id: t.id, n: occ }); else openTx({ id: t.id, n: occ });
+}
+function commitEdit(data) {
+  if (fctx.scope === 'one') data.rec = null;
+  if (fctx.id && fctx.scope) {
+    const res = applyRecurEdit(state.tx, { id: fctx.id, occ: fctx.occ, scope: fctx.scope, fromDate: fctx.fromDate || data.date, today: todayN(), patch: data, uid });
+    if (res.error) { toast(res.error); return false; }
+    state.tx = res.tx;
+    return true;
+  }
+  if (fctx.id) { const t = state.tx.find(x => x.id === fctx.id); Object.assign(t, data); delete t.demo; if (!data.rec) t.skip = []; return true; }
+  state.tx.push({ id: uid(), skip: [], ...data });
+  return true;
+}
 function openTx(o = {}) {
+  const prev = { scope: fctx.scope, occ: fctx.occ, fromDate: fctx.fromDate };
   const t = o.id ? state.tx.find(x => x.id === o.id) : null;
-  if (t && t.remit) return openRemit({ id: t.id });
+  if (t && t.remit) return openRemit({ id: t.id, n: o.n });
+  if (t && t.rec && !prev.scope) return openScope('edit', t, o.n ? +o.n : pd(t.date));
   const type = t ? t.type : (o.type || 'expense');
-  fctx = { id: t && t.id, type, cat: t ? t.cat : (type === 'expense' ? 'food' : 'salary') };
-  const date = t ? t.date : (o.date || fd(todayN())), acc = t ? t.acc : (ui.acc !== 'all' ? ui.acc : state.accounts[0].id), quick = !!o.quick && !t, cur = t ? txCur(t) : accOf(acc).cur;
+  const scope = t && t.rec ? prev.scope : null;
+  let date = t ? t.date : (o.date || fd(todayN()));
+  if (scope === 'one') date = fd(prev.occ);
+  else if (scope === 'future' || scope === 'from') date = prev.fromDate || fd(Math.max(prev.occ, todayN()));
+  fctx = { id: t && t.id, type, cat: t ? t.cat : (type === 'expense' ? 'food' : 'salary'), scope, occ: prev.occ, fromDate: date };
+  const acc = t ? t.acc : (ui.acc !== 'all' ? ui.acc : state.accounts[0].id), quick = !!o.quick && !t, cur = t ? txCur(t) : accOf(acc).cur;
+  const showRepeat = scope !== 'one';
+  const scopeLine = scope === 'one' ? 'Only this date changes. Every other repeat stays as it is.' : (scope === 'future' || scope === 'from') ? 'This applies from the date shown forward. Earlier dates stay in your history.' : '';
   sheet(`<form id="txForm" autocomplete="off"><div class="row between"><h2 style="margin:0">${t ? 'Edit item' : quick ? 'Quick add' : 'Add item'}</h2><button type="button" class="iconbtn" data-a="back" aria-label="Close">✕</button></div>
   ${quick ? `<div class="row wrap" style="margin-top:8px"><button type="button" class="btn sm grow" data-a="remitnew">👨‍👩‍👦 Send money to family</button><button type="button" class="btn sm grow" data-a="iou">🤝 Borrow / lend</button></div>` : ''}
   <div class="seg" style="margin:10px 0" id="typeSeg"><button type="button" data-a="settype" data-t="expense" class="${type === 'expense' ? 'on' : ''}">Expense</button><button type="button" data-a="settype" data-t="income" class="${type === 'income' ? 'on' : ''}">Income</button></div>
@@ -296,11 +333,11 @@ function openTx(o = {}) {
   <label class="f">Account</label><select name="acc">${state.accounts.map(a => `<option value="${a.id}" ${a.id === acc ? 'selected' : ''}>${esc(a.name)} (${a.cur})</option>`).join('')}</select>
   ${quick ? `<button type="button" class="btn sm" style="margin-top:10px" data-a="more">More options ›</button>` : ''}
   <div id="more" ${quick ? 'hidden' : ''}>
-    <label class="f">${t && t.rec ? 'Series starts on' : 'Date'}</label><input type="date" name="date" value="${date}" required>
-    <label class="f">Repeat</label><select name="freq" id="fFreq"><option value="none">Does not repeat</option>${Object.entries(FREQ).map(([k, v]) => `<option value="${k}" ${t && t.rec && t.rec.freq === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
-    <div id="endRow" ${t && t.rec ? '' : 'hidden'}><label class="f">Ends on (optional)</label><input type="date" name="end" value="${t && t.rec ? t.rec.end || '' : ''}"></div>
+    <label class="f">${scope ? (scope === 'one' ? 'This date' : 'From') : (t && t.rec ? 'Series starts on' : 'Date')}</label><input type="date" name="date" value="${date}" ${scope ? 'disabled' : ''} ${scope ? '' : 'required'}>
+    ${showRepeat ? `<label class="f">Repeat</label><select name="freq" id="fFreq"><option value="none">Does not repeat</option>${Object.entries(FREQ).map(([k, v]) => `<option value="${k}" ${t && t.rec && t.rec.freq === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
+    <div id="endRow" ${t && t.rec && scope !== 'one' ? '' : 'hidden'}><label class="f">Ends on (optional)</label><input type="date" name="end" value="${t && t.rec ? t.rec.end || '' : ''}"></div>` : ''}
     <label class="f">Note</label><input name="note" maxlength="60" placeholder="e.g. Rent, Insurance" value="${t ? esc(t.note) : ''}">
-    ${t && t.rec ? '<div class="small muted" style="margin-top:6px">Editing changes the whole repeating series.</div>' : ''}
+    ${scopeLine ? `<div class="small muted" style="margin-top:6px">${scopeLine}</div>` : ''}
   </div>
   <button class="btn primary block" style="margin-top:16px" type="submit">${t ? 'Save changes' : 'Add'}</button></form>`);
   setTimeout(() => { const a = $('#fAmount'); a && !t && a.focus(); }, 50);
@@ -308,26 +345,34 @@ function openTx(o = {}) {
 function submitTx(f) {
   const v = new FormData(f), amount = parseFloat(String(v.get('amount')).replace(/,/g, ''));
   if (!(amount > 0)) { toast('Enter an amount above 0'); return; }
-  const date = v.get('date') || fd(todayN()), freq = v.get('freq') || 'none', end = v.get('end') || '';
+  const date = v.get('date') || fctx.fromDate || fd(todayN()), freq = fctx.scope === 'one' ? 'none' : (v.get('freq') || 'none'), end = v.get('end') || '';
   if (freq !== 'none' && end && end < date) { toast('End date is before the start'); return; }
   const rec = freq === 'none' ? null : { freq, end };
-  const data = { type: fctx.type, amount: Math.round(amount * 100) / 100, cur: v.get('cur'), cat: fctx.cat, acc: v.get('acc'), date, note: (v.get('note') || '').trim(), rec };
-  if (fctx.id) { const t = state.tx.find(x => x.id === fctx.id); Object.assign(t, data); delete t.demo; if (!rec) t.skip = []; }
-  else state.tx.push({ id: uid(), skip: [], ...data });
+  const data = { type: fctx.type, amount: round2(amount), cur: v.get('cur'), cat: fctx.cat, acc: v.get('acc'), date, note: (v.get('note') || '').trim(), rec };
+  if (!commitEdit(data)) return;
   toast(fctx.id ? 'Saved' : 'Added'); changed();
 }
 function openDel(id, n) {
   const t = state.tx.find(x => x.id === id); if (!t) return;
   if (!t.rec) { sheet(`<h2>Delete this item?</h2><p class="muted">${esc(titleOf(t))} · ${fmtTx(t)}</p><div class="row"><button class="btn grow" data-a="back">Cancel</button><button class="btn danger grow" data-a="delall" data-id="${id}">Delete</button></div>`); return; }
-  sheet(`<h2>Delete repeating item</h2><p class="muted">${esc(titleOf(t))} · ${FREQ[t.rec.freq]}</p><div style="display:grid;gap:8px"><button class="btn" data-a="delskip" data-id="${id}" data-n="${n}">Skip only ${fmtDate(+n)}</button><button class="btn danger" data-a="delall" data-id="${id}">Delete the whole series</button><button class="btn" data-a="back">Cancel</button></div>`);
+  openScope('delete', t, n ? +n : pd(t.date));
 }
 
 /* ---------- family remittance form ---------- */
 function openRemit(o = {}) {
-  const t = o.id ? state.tx.find(x => x.id === o.id) : null, acc = t ? t.acc : (ui.acc !== 'all' ? ui.acc : state.accounts[0].id);
+  const t = o.id ? state.tx.find(x => x.id === o.id) : null;
+  const prev = t ? { scope: fctx.scope, occ: fctx.occ, fromDate: fctx.fromDate } : {};
+  if (t && t.rec && !prev.scope) return openScope('edit', t, o.n ? +o.n : pd(t.date));
+  const acc = t ? t.acc : (ui.acc !== 'all' ? ui.acc : state.accounts[0].id);
   const cur = t ? txCur(t) : (state.settings.lastRemitCur || 'MMK'), to = t ? t.remit.to : (o.to || state.people[0]);
   const people = state.people.includes(to) ? state.people : [...state.people, to];
-  fctx = { id: t && t.id };
+  const scope = t && t.rec ? prev.scope : null;
+  let date = t ? t.date : (o.date || fd(todayN()));
+  if (scope === 'one') date = fd(prev.occ);
+  else if (scope === 'future' || scope === 'from') date = prev.fromDate || fd(Math.max(prev.occ, todayN()));
+  fctx = { id: t && t.id, scope, occ: prev.occ, fromDate: date };
+  const showRepeat = scope !== 'one';
+  const scopeLine = scope === 'one' ? 'Only this date changes. Every other repeat stays as it is.' : (scope === 'future' || scope === 'from') ? 'This applies from the date shown forward. Earlier dates stay in your history.' : '';
   sheet(`<form id="remitForm" autocomplete="off"><div class="row between"><h2 style="margin:0">${t ? 'Edit remittance' : '👨‍👩‍👦 Send money to family'}</h2><button type="button" class="iconbtn" data-a="back" aria-label="Close">✕</button></div>
   <label class="f">Recipient</label><select name="to" id="rTo">${people.map(p => `<option ${p === to ? 'selected' : ''}>${esc(p)}</option>`).join('')}<option value="__new">＋ Add someone new…</option></select>
   <input name="newto" id="rNew" placeholder="Name or relation (e.g. Sister)" maxlength="30" hidden style="margin-top:6px">
@@ -335,10 +380,11 @@ function openRemit(o = {}) {
   <div class="row" style="margin-top:2px"><div class="grow"><label class="f">Fee (same currency)</label><input name="fee" id="rFee" inputmode="decimal" placeholder="0" value="${t && t.fee ? t.fee : ''}"></div><div class="grow"><label class="f">Method</label><select name="method">${METHODS.map(m => `<option ${t && t.remit.method === m ? 'selected' : ''}>${m}</option>`).join('')}</select></div></div>
   <label class="f">Take it from account</label><select name="acc" id="rAcc">${state.accounts.map(a => `<option value="${a.id}" ${a.id === acc ? 'selected' : ''}>${esc(a.name)} (${a.cur})</option>`).join('')}</select>
   <div class="small muted" id="rPrev" style="margin-top:6px"></div>
-  <label class="f">${t && t.rec ? 'Series starts on' : 'Date'}</label><input type="date" name="date" value="${t ? t.date : (o.date || fd(todayN()))}" required>
-  <label class="f">Repeat</label><select name="freq" id="rFreq"><option value="none">One time</option>${Object.entries(FREQ_SHORT).map(([k, v]) => `<option value="${k}" ${t && t.rec && t.rec.freq === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
-  <div id="rEndRow" ${t && t.rec ? '' : 'hidden'}><label class="f">Ends on (optional)</label><input type="date" name="end" value="${t && t.rec ? t.rec.end || '' : ''}"></div>
+  <label class="f">${scope ? (scope === 'one' ? 'This date' : 'From') : (t && t.rec ? 'Series starts on' : 'Date')}</label><input type="date" name="date" value="${date}" ${scope ? 'disabled' : ''} ${scope ? '' : 'required'}>
+  ${showRepeat ? `<label class="f">Repeat</label><select name="freq" id="rFreq"><option value="none">One time</option>${Object.entries(FREQ_SHORT).map(([k, v]) => `<option value="${k}" ${t && t.rec && t.rec.freq === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
+  <div id="rEndRow" ${t && t.rec ? '' : 'hidden'}><label class="f">Ends on (optional)</label><input type="date" name="end" value="${t && t.rec ? t.rec.end || '' : ''}"></div>` : ''}
   <label class="f">Note</label><input name="note" maxlength="60" placeholder="e.g. Monthly support, school fees" value="${t ? esc(t.note) : ''}">
+  ${scopeLine ? `<div class="small muted" style="margin-top:6px">${scopeLine}</div>` : ''}
   <button class="btn primary block" style="margin-top:16px" type="submit">${t ? 'Save changes' : 'Save remittance'}</button>
   ${t ? `<button type="button" class="btn danger block" style="margin-top:10px" data-a="del" data-id="${t.id}" data-n="${pd(t.date)}">Delete…</button>` : ''}</form>`);
   updateRemitPrev();
@@ -352,10 +398,10 @@ function submitRemit(f) {
   const v = new FormData(f), amount = num(v.get('amount')), fee = num(v.get('fee')) || 0;
   if (!(amount > 0)) return toast('Enter the amount sent');
   let to = v.get('to'); if (to === '__new') { to = (v.get('newto') || '').trim(); if (!to) return toast('Type the recipient name'); if (!state.people.includes(to)) state.people.push(to); }
-  const date = v.get('date'), freq = v.get('freq'), end = v.get('end') || ''; if (freq !== 'none' && end && end < date) return toast('End date is before the start');
-  const data = { type: 'expense', cat: 'remit', amount: Math.round(amount * 100) / 100, fee: Math.round(fee * 100) / 100, cur: v.get('cur'), acc: v.get('acc'), date, note: (v.get('note') || '').trim(), rec: freq === 'none' ? null : { freq, end }, remit: { to, method: v.get('method') } };
+  const date = v.get('date') || fctx.fromDate || fd(todayN()), freq = fctx.scope === 'one' ? 'none' : (v.get('freq') || 'none'), end = v.get('end') || ''; if (freq !== 'none' && end && end < date) return toast('End date is before the start');
+  const data = { type: 'expense', cat: 'remit', amount: round2(amount), fee: round2(fee), cur: v.get('cur'), acc: v.get('acc'), date, note: (v.get('note') || '').trim(), rec: freq === 'none' ? null : { freq, end }, remit: { to, method: v.get('method') } };
   state.settings.lastRemitCur = data.cur;
-  if (fctx.id) { const t = state.tx.find(x => x.id === fctx.id); Object.assign(t, data); delete t.demo; if (!data.rec) t.skip = []; } else state.tx.push({ id: uid(), skip: [], ...data });
+  if (!commitEdit(data)) return;
   toast('Remittance saved'); changed();
 }
 
@@ -637,8 +683,8 @@ function viewSettings() {
   <label class="f">About me (optional, sent with your numbers)</label><textarea name="profile" rows="2" maxlength="240">${esc(ai.profile)}</textarea>
   <div class="row" style="margin-top:12px"><button class="btn primary grow" type="submit">Save AI settings</button><button type="button" class="btn" data-a="testai">Test</button></div>${ai.key ? `<button type="button" class="btn danger sm" style="margin-top:10px" data-a="rmkey">Remove saved key</button>` : ''}</form>
   <div class="disc">Sends monthly totals, categories, balances, goals, family-support totals by recipient label and net IOU amounts. Never your notes, IOU names or the key. Not financial advice.</div></div>
-  <div class="glass"><h2>Backup & export</h2><div class="row wrap"><button class="btn grow" data-a="expjson">Backup JSON</button><button class="btn grow" data-a="impjson">Import JSON</button><button class="btn grow" data-a="expcsv">Export CSV</button></div><input type="file" id="impFile" accept="application/json,.json" hidden><div class="small muted" style="margin-top:6px">Backup includes accounts, items, remittances, IOUs, goals and exchange rates. Never the API key.</div></div>
-  <div class="glass"><h2>App</h2><div class="small muted">Offline status: <b id="swState">${esc(swState)}</b> · Version 2.0</div>${deferredInstall ? `<button class="btn primary block" style="margin-top:10px" data-a="install">Install app</button>` : `<div class="small muted" style="margin-top:6px">To install: Chrome menu ⋮ → Add to Home screen / Install app.</div>`}</div>
+  <div class="glass"><h2>Backup &amp; import</h2><div class="row wrap"><button class="btn grow" data-a="expjson">Save backup</button><button class="btn grow" data-a="impjson">Restore backup</button><button class="btn grow" data-a="expcsv">Export CSV</button><button class="btn grow" data-a="screen" data-s="csv">Import bank CSV</button></div><input type="file" id="impFile" accept="application/json,.json" hidden><div class="small muted" style="margin-top:6px">A backup holds accounts, items, remittances, borrow records, goals, crypto and your exchange rates. It never includes the API key. Restore can merge with this phone or replace it.</div>${state.meta.lastBackup ? `<div class="small muted">Last backup ${fmtDay(state.meta.lastBackup)}</div>` : '<div class="small muted">No backup saved from this phone yet.</div>'}</div>
+  <div class="glass"><h2>App</h2><div class="small muted">Offline status: <b id="swState">${esc(swState)}</b> · ${esc(APP.name)} · version 6</div>${deferredInstall ? `<button class="btn primary block" style="margin-top:10px" data-a="install">Install app</button>` : `<div class="small muted" style="margin-top:6px">To install: Chrome menu ⋮ → Add to Home screen / Install app.</div>`}</div>
   <div class="glass"><h2>Danger zone</h2><button class="btn danger block" data-a="clearall">Clear all my data</button></div>`;
 }
 function openAcct(id) {
@@ -661,14 +707,15 @@ function addTxFromPay(i, amount, accId, date) {
 /* ---------- actions ---------- */
 const QP = { save: 'How can I save more each month?', cut: 'Where can I cut spending?', car: 'Give me a plan to reach my car fund faster.', family: 'How should I budget for supporting my family?', debt: 'What is the best way to pay off what I owe?' };
 const A = {
-  tab: d => { ui.tab = d.tab; ui.dayOpen = null; closeSheet(); render(); setScroll(0); if (d.tab === 'crypto') autoRefresh(); },
+  tab: d => { ui.tab = d.tab; ui.screen = null; ui.dayOpen = null; closeSheet(); render(); setScroll(0); if (d.tab === 'crypto') autoRefresh(); },
   acc: d => { ui.acc = d.id; render(); },
   mprev: () => { if (--ui.m < 0) { ui.m = 11; ui.y--; } render(); }, mnext: () => { if (++ui.m > 11) { ui.m = 0; ui.y++; } render(); },
   rprev: () => { if (--ui.rm < 0) { ui.rm = 11; ui.ry--; } render(); }, rnext: () => { if (++ui.rm > 11) { ui.rm = 0; ui.ry++; } render(); },
   gotoday: () => { const t = ymd(todayN()); ui.y = t.y; ui.m = t.m; render(); },
   day: d => openDay(+d.n), upcoming: openUpcoming, closeall: closeAll, back,
   add: d => openTx({ date: d.n ? fd(+d.n) : undefined }), fabadd: () => { ui.dayOpen = null; openTx({ quick: true }); },
-  edit: d => openTx({ id: d.id }), del: d => openDel(d.id, d.n),
+  edit: d => beginEdit(d.id, d.n), del: d => openDel(d.id, d.n),
+  scopedo: d => applyScope(d), scopefrom: () => { const el = $('#scopeFrom'); if (el) el.hidden = false; },
   delall: d => { state.tx = state.tx.filter(t => t.id !== d.id); toast('Deleted'); changed(); },
   delskip: d => { const t = state.tx.find(x => x.id === d.id); (t.skip = t.skip || []).push(fd(+d.n)); toast('Skipped that day'); changed(); },
   settype: d => { fctx.type = d.t; fctx.cat = d.t === 'expense' ? 'food' : 'salary'; $('#catGrid').innerHTML = catGrid(d.t, fctx.cat); document.querySelectorAll('#typeSeg button').forEach(b => b.classList.toggle('on', b.dataset.t === d.t)); },
@@ -704,13 +751,32 @@ const A = {
   resetrates: async () => { if (await ask('Reset all exchange rates to the built-in estimates?', 'Reset')) { state.settings.rates = { ...DEFAULT_RATES }; state.settings.ratesCustom = {}; state.settings.ratesUpdated = null; save(); render(); toast('Rates reset'); } },
   testai: testAI,
   rmkey: async () => { if (await ask('Remove your saved API key from this phone?', 'Remove')) { ai.key = ''; saveAI(); render(); toast('Key removed'); } },
-  expjson: () => { const { settings, accounts, tx, goals, ious, people, crypto } = state; download(`budgetpulse-backup-${todayISO()}.json`, JSON.stringify({ app: 'budgetpulse', v: 2, exported: new Date().toISOString(), data: { settings, accounts, tx, goals, ious, people, crypto } }, null, 1), 'application/json'); toast('Backup saved (no API key inside)'); },
+  expjson: () => { state.meta.lastBackup = todayISO(); delete state.meta.backupSnooze; save(); const { settings, accounts, tx, goals, ious, people, crypto } = state; download(`${appSlug()}-backup-${todayISO()}.json`, JSON.stringify({ app: appSlug(), name: APP.name, v: 3, exported: new Date().toISOString(), data: { settings, accounts, tx, goals, ious, people, crypto } }, null, 1), 'application/json'); toast('Backup saved (no API key inside)'); render(); },
   impjson: () => $('#impFile').click(),
-  expcsv: () => { const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`; const rows = [['date', 'type', 'amount', 'currency', 'fee', 'category', 'account', 'recipient', 'method', 'note', 'repeat', 'repeat_until'].join(',')].concat(state.tx.map(t => [t.date, t.type, t.amount, txCur(t), t.fee || '', CATS[t.cat].l, accName(t.acc), t.remit ? t.remit.to : '', t.remit ? t.remit.method : '', t.note, t.rec ? t.rec.freq : '', t.rec ? t.rec.end : ''].map(q).join(','))); rows.push('', ['iou_person', 'direction', 'amount', 'currency', 'remaining', 'due', 'note'].join(',')); state.ious.forEach(i => rows.push([i.who, i.dir === 'owed' ? 'they owe me' : 'I owe', i.amount, i.cur, remaining(i), i.due, i.note].map(q).join(','))); download(`budgetpulse-export-${todayISO()}.csv`, rows.join('\n'), 'text/csv'); toast('CSV saved'); },
+  expcsv: () => { const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`; const rows = [['date', 'type', 'amount', 'currency', 'fee', 'category', 'account', 'recipient', 'method', 'note', 'repeat', 'repeat_until'].join(',')].concat(state.tx.map(t => [t.date, t.type, t.amount, txCur(t), t.fee || '', CATS[t.cat].l, accName(t.acc), t.remit ? t.remit.to : '', t.remit ? t.remit.method : '', t.note, t.rec ? t.rec.freq : '', t.rec ? t.rec.end : ''].map(q).join(','))); rows.push('', ['iou_person', 'direction', 'amount', 'currency', 'remaining', 'due', 'note'].join(',')); state.ious.forEach(i => rows.push([i.who, i.dir === 'owed' ? 'they owe me' : 'I owe', i.amount, i.cur, remaining(i), i.due, i.note].map(q).join(','))); download(`${appSlug()}-export-${todayISO()}.csv`, rows.join('\n'), 'text/csv'); toast('CSV saved'); },
+  impmerge: () => { const d = ui.pendingBackup; if (!d) return; const merged = mergeBackup(state, d); adoptBackup(merged.state); toast(`Merged ${merged.added.tx} new item${merged.added.tx === 1 ? '' : 's'}`); changed(); },
+  impreplace: async () => { const d = ui.pendingBackup; if (!d) return; if (!await ask('Replace everything on this phone with this backup? Current items will be removed.', 'Replace')) return; adoptBackup({ meta: { demo: false, created: Date.now(), lastBackup: todayISO() }, settings: d.settings || {}, accounts: d.accounts, tx: d.tx, goals: d.goals || [], ious: d.ious || [], people: d.people, crypto: d.crypto }); toast('Backup replaced what was on this phone'); changed(); },
   install: async () => { if (deferredInstall) { deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; render(); } },
   clearall: async () => { if (!await ask('This erases ALL accounts, bills, remittances, IOUs, goals and chat on this phone. Back up first if unsure. Continue?', 'Erase everything')) return; state = blank(); chat = []; ui.acc = 'all'; ui.person = 'all'; saveChat(); toast('All data cleared'); changed(); }
 };
-Object.assign(A, CRYPTO_ACTIONS);
+function adoptBackup(st) {
+  state = migrate(st);
+  if (state.accounts.some(a => a.demo) || state.tx.some(x => x.demo)) state.meta.demo = true;
+  ui.acc = 'all'; ui.person = 'all'; ui.pendingBackup = null; ui.screen = null;
+}
+function openBackupChoice(v) {
+  if (!v.ok) {
+    sheet(`<h2>Cannot import</h2><p class="muted">This file is not a ${esc(APP.name)} backup.</p><ul>${v.errors.slice(0, 8).map(e => `<li>${esc(e)}</li>`).join('')}</ul><button class="btn block" data-a="closeall">Close</button>`);
+    return;
+  }
+  ui.pendingBackup = v.data;
+  const s = v.summary;
+  sheet(`<h2>Restore backup</h2><p>${s.accounts} accounts · ${s.tx} items · ${s.goals} goals · ${s.ious} borrow records</p>
+    <p class="small muted">Merge keeps what is on this phone and adds anything new. If an item has the same id, this phone's copy stays. Replace removes what is here and uses the file.</p>
+    <div class="row"><button class="btn primary grow" data-a="impmerge">Merge</button><button class="btn danger grow" data-a="impreplace">Replace</button></div>
+    <button class="btn block" style="margin-top:8px" data-a="closeall">Cancel</button>`);
+}
+Object.assign(A, CRYPTO_ACTIONS, TOOL_ACTIONS);
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-a]'); if (!el) return; const a = el.dataset.a;
   if (a === 'closebg') { if (e.target === el) closeAll(); return; }
@@ -718,7 +784,7 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('submit', e => {
   e.preventDefault(); const f = e.target, v = new FormData(f);
-  if (cryptoSubmit(f, v)) return;
+  if (cryptoSubmit(f, v) || toolSubmit(f, v)) return;
   if (f.id === 'txForm') submitTx(f);
   else if (f.id === 'remitForm') submitRemit(f);
   else if (f.id === 'askForm') { const i = $('#askInput'), q = i.value; i.value = ''; sendQuestion(q); }
@@ -753,10 +819,20 @@ document.addEventListener('submit', e => {
     const k = (v.get('key') || '').trim(); if (k) ai.key = k; saveAI(); render(); toast('AI settings saved');
   }
 });
-document.addEventListener('input', e => { if (e.target.closest && e.target.closest('#remitForm')) updateRemitPrev(); cryptoOnInput(e); });
+document.addEventListener('input', e => {
+  if (e.target.closest && e.target.closest('#remitForm')) updateRemitPrev();
+  cryptoOnInput(e);
+  const t = e.target;
+  if (!t.dataset || !t.dataset.alloc || !ui.allocDraft) return;
+  if (t.dataset.alloc === 'amount') ui.allocDraft.amount = num(t.value) || 0;
+  else if (t.dataset.alloc === 'line') ui.allocDraft.lines[+t.dataset.i].amount = Math.max(0, num(t.value) || 0);
+  const lab = $('#allocLeft');
+  if (lab) { const left = allocationLeft(ui.allocDraft.amount, ui.allocDraft.lines.map(l => l.amount)); lab.textContent = left < 0 ? 'Over by ' + fmt(-left) : 'Left to spend ' + fmt(left); lab.className = left < 0 ? 'neg' : 'pos'; }
+});
 document.addEventListener('change', e => {
   const t = e.target;
-  if (t.id === 'fFreq') $('#endRow').hidden = t.value === 'none';
+  if (t.id === 'fFreq') { const row = $('#endRow'); if (row) row.hidden = t.value === 'none'; }
+  else if (t.id === 'wifFreq') { const row = $('#wifEnd'); if (row) row.hidden = t.value === 'none'; }
   else if (t.id === 'rFreq') $('#rEndRow').hidden = t.value === 'none';
   else if (t.id === 'rTo') { $('#rNew').hidden = t.value !== '__new'; if (t.value === '__new') $('#rNew').focus(); }
   else if (t.id === 'rCur' || t.id === 'rAcc') updateRemitPrev();
@@ -768,26 +844,35 @@ document.addEventListener('change', e => {
     const n = num(t.value), c = t.dataset.c; if (!(n > 0)) { toast('Enter a rate above 0'); t.value = state.settings.rates[c]; return; }
     state.settings.rates[c] = n; state.settings.ratesCustom[c] = true; state.settings.ratesUpdated = todayISO(); save(); toast(`1 USD = ${n.toLocaleString('en-US')} ${c} saved`); render();
   }
+  else if (t.dataset && t.dataset.alloc === 'save' && ui.allocDraft) ui.allocDraft.lines[+t.dataset.i].save = t.checked;
+  else if (t.dataset && t.dataset.alloc === 'date' && ui.allocDraft) ui.allocDraft.date = t.value;
+  else if (t.dataset && t.dataset.alloc === 'acc' && ui.allocDraft) ui.allocDraft.acc = t.value;
+  else if (t.dataset && t.dataset.csv === 'col' && ui.csv) { ui.csv.map[t.dataset.k] = +t.value; rebuildCsv(); render(); }
+  else if (t.dataset && t.dataset.csv === 'acc' && ui.csv) ui.csv.acc = t.value;
+  else if (t.dataset && t.dataset.csv === 'use' && ui.csv) { ui.csv.use[t.dataset.i] = t.checked; const row = ui.csv.preview.find(r => String(r.index) === t.dataset.i); if (row) row.use = t.checked; const btn = document.querySelector('[data-a="csvimport"]'); if (btn) { const n = ui.csv.preview.filter(r => r.use && !r.errors.length).length; btn.textContent = `Import ${n} item${n === 1 ? '' : 's'}`; btn.disabled = !n; } }
+  else if (t.id === 'csvFile' && t.files && t.files[0]) {
+    const file = t.files[0], r = new FileReader();
+    r.onload = () => { loadCsvText(String(r.result || '')); if (ui.csv) render(); };
+    r.readAsText(file); t.value = '';
+  }
   else if (t.id === 'impFile' && t.files[0]) {
-    const r = new FileReader(); r.onload = async () => {
-      try {
-        const j = JSON.parse(r.result), d = j.data || j; if (!Array.isArray(d.accounts) || !Array.isArray(d.tx) || !d.accounts.length) throw 0;
-        if (!await ask(`Replace everything on this phone with this backup (${d.accounts.length} accounts, ${d.tx.length} items)?`, 'Import')) return;
-        state = migrate({ meta: { demo: false, created: Date.now() }, settings: d.settings || {}, accounts: d.accounts, tx: d.tx, goals: d.goals || [], ious: d.ious || [], people: d.people, crypto: d.crypto });
-        if (state.accounts.some(a => a.demo) || state.tx.some(x => x.demo)) state.meta.demo = true; ui.acc = 'all'; ui.person = 'all'; toast('Backup imported'); changed();
-      } catch { toast('That file is not a valid backup'); }
-    }; r.readAsText(t.files[0]); t.value = '';
+    const file = t.files[0], r = new FileReader();
+    r.onload = () => { let j; try { j = JSON.parse(r.result); } catch { toast('That file is not valid JSON'); return; } openBackupChoice(validateBackup(j)); };
+    r.readAsText(file); t.value = '';
   }
 });
-addEventListener('keydown', e => { if (e.key === 'Escape') { const o = document.querySelector('.overlay'); if (o && !o.style.zIndex) closeAll(); } });
+addEventListener('keydown', e => { if (e.key === 'Escape') { const o = document.querySelector('.overlay'); if (o && !o.style.zIndex) closeAll(); else if (!o && ui.screen) { ui.screen = null; render(); } } });
 
 /* ---------- render / init ---------- */
 function render() {
-  $('#view').innerHTML = ({ home: viewHome, people: viewPeople, crypto: viewCrypto, coach: viewCoach, settings: viewSettings })[ui.tab]();
-  document.querySelectorAll('#nav button[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === ui.tab));
-  { const on = ui.tab === 'home' || ui.tab === 'people'; $('#fab').classList.toggle('show', on); document.body.classList.toggle('hasfab', on); }
-  $('#subtitle').textContent = { home: 'Personal budget calendar', people: 'Family & people', crypto: 'Crypto portfolio', coach: 'Coach & reports', settings: 'Settings' }[ui.tab];
-  if (ui.tab === 'coach' && ui.coach === 'ai') renderChat();
+  document.title = APP.name;
+  const screens = { whatif: viewWhatIf, alloc: viewAlloc, csv: viewCsv };
+  $('#view').innerHTML = (ui.screen && screens[ui.screen]) ? screens[ui.screen]() : ({ home: viewHome, people: viewPeople, crypto: viewCrypto, coach: viewCoach, settings: viewSettings })[ui.tab]();
+  document.querySelectorAll('#nav button[data-tab]').forEach(b => b.classList.toggle('on', !ui.screen && b.dataset.tab === ui.tab));
+  { const on = !ui.screen && (ui.tab === 'home' || ui.tab === 'people'); $('#fab').classList.toggle('show', on); document.body.classList.toggle('hasfab', on); }
+  const titles = { home: APP.tagline, people: 'Family & people', crypto: 'Crypto portfolio', coach: 'Coach & reports', settings: 'Settings', whatif: 'What-if sandbox', alloc: 'Payday split', csv: 'Import CSV' };
+  $('#subtitle').textContent = ui.screen ? titles[ui.screen] : titles[ui.tab];
+  if (!ui.screen && ui.tab === 'coach' && ui.coach === 'ai') renderChat();
 }
 function netBadge() { $('#netbadge').hidden = navigator.onLine; }
 addEventListener('online', netBadge); addEventListener('offline', netBadge);
@@ -802,4 +887,4 @@ if ('serviceWorker' in navigator) {
 } else setSw('Not supported');
 load(); render(); netBadge(); autoRefresh();
 addEventListener('online', () => { netBadge(); autoRefresh(); });
-window.__bp = { get state() { return state; }, series, eventsIn, occurrences, insights, buildSummary, fd, pd, todayN, conv, remitData, ioNets, remaining };
+window.__bp = { get state() { return state; }, series, forecast, eventsIn, occurrences, insights, buildSummary, fd, pd, todayN, conv, remitData, ioNets, remaining, APP, render };
