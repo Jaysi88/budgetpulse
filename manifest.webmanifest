@@ -1,6 +1,6 @@
 {
-  "name": "CrewPulse — Offline budget calendar",
-  "short_name": "CrewPulse",
+  "name": "BalanceLeft — Offline budget calendar",
+  "short_name": "BalanceLeft",
   "description": "Offline budget calendar",
   "start_url": "./",
   "scope": "./",

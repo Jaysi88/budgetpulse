@@ -23,7 +23,7 @@ Do not put the service-role key, a secret key, or the database password in the a
 
 ## Redirect URL
 
-In the Supabase dashboard, Authentication → URL configuration, add the exact address you open the app on, including a sub-folder if you use one (for example `https://nextwavefusion.com/crewpulse/`). The sign-in email sends the browser back to that address.
+In the Supabase dashboard, Authentication → URL configuration, add the exact address you open the app on, including a sub-folder if you use one (for example `https://jaysi88.github.io/budgetpulse/`). The sign-in email sends the browser back to that address.
 
 ## How a sync decides
 
