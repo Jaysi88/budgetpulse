@@ -15,7 +15,9 @@ The visible name is **CrewPulse**. Saved data still uses the existing `budgetpul
 - Repeating edits: this one only, this and future, or all future from a date — past days stay as they were
 - Bank CSV import with column mapping, common dates, and duplicate flags
 - Backup and restore (merge or replace), with a reminder if there has been no backup for 30 days
-- Multi-currency (USD, SGD, MYR, AED, MMK) with your own rates
+- Multi-currency (USD, SGD, MYR, AED, MMK, and any extra code you add) with live rates from a no-key feed, cached offline, and a manual override that a refresh will not replace
+- Payday pace alert on Home when projected spending, plus what is already scheduled, falls below your limit
+- Local snapshots of the last three saves, and an optional Supabase sync that stays off until `config.js` has a URL and anon key (`docs/SYNC.md`)
 - Goals, crypto portfolio and DCA, rule-based coach, optional AI chat
 - Works offline after the first online load, including when the site is hosted in a sub-path such as `/crewpulse/`
 
@@ -30,6 +32,8 @@ Open http://localhost:8765 . For a sub-path, serve the parent folder and open `/
 ```bash
 node tests/logic.test.js
 ```
+
+The same command runs in GitHub Actions on every push and pull request.
 
 ## AI coach
 

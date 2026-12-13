@@ -443,3 +443,179 @@ function backupIsDue(meta, today, now) {
   if (!meta.created) return false;
   return now - meta.created >= 30 * DAY;
 }
+
+/* ---------- currency ---------- */
+/* Rates are units of that currency for 1 USD (USD is always 1). */
+function currencyCodes(extra) {
+  const out = ['USD', 'SGD', 'AED', 'MYR', 'MMK'];
+  for (const raw of extra || []) {
+    const code = String(raw || '').trim().toUpperCase();
+    if (/^[A-Z]{3}$/.test(code) && out.indexOf(code) < 0) out.push(code);
+  }
+  return out;
+}
+function convertAmount(amount, from, to, rates) {
+  const n = Number(amount);
+  if (!isFinite(n)) return 0;
+  const src = String(from || to || 'USD').trim().toUpperCase();
+  const dst = String(to || src).trim().toUpperCase();
+  if (src === dst) return round2(n);
+  const rf = Number(rates && rates[src]);
+  const rt = Number(rates && rates[dst]);
+  if (!(rf > 0) || !(rt > 0)) return null;
+  return round2(n / rf * rt);
+}
+function parseOpenEr(payload) {
+  if (!payload || payload.result !== 'success' || !payload.rates || typeof payload.rates !== 'object') {
+    return { ok: false, error: 'Rates response was not usable' };
+  }
+  const rates = {};
+  for (const [raw, v] of Object.entries(payload.rates)) {
+    const code = String(raw).toUpperCase();
+    const n = Number(v);
+    if (/^[A-Z]{3}$/.test(code) && n > 0) rates[code] = n;
+  }
+  if (!(rates.USD > 0)) rates.USD = 1;
+  let asOf = null;
+  const unix = Number(payload.time_last_update_unix);
+  if (unix > 0) asOf = fd(Math.floor(unix / 86400));
+  return { ok: true, rates, asOf, base: payload.base_code || 'USD' };
+}
+function mergeLiveRates(current, incoming, custom) {
+  const next = Object.assign({ USD: 1 }, current || {});
+  const keep = custom || {};
+  for (const [raw, v] of Object.entries(incoming || {})) {
+    const code = String(raw).toUpperCase();
+    const n = Number(v);
+    if (!/^[A-Z]{3}$/.test(code) || !(n > 0) || code === 'USD') continue;
+    if (keep[code]) continue;
+    next[code] = n;
+  }
+  next.USD = 1;
+  return next;
+}
+
+/* ---------- payday pace ---------- */
+/* Repeating items are already on the calendar, so the pace is only
+   one-off spending over the recent window. */
+function spendingPace(tx, opts) {
+  opts = opts || {};
+  const today = opts.today;
+  const days = Math.max(1, opts.days || 14);
+  const start = today - days + 1;
+  const ids = opts.accountIds ? new Set(opts.accountIds) : null;
+  const amountOf = opts.amountOf || (t => (+t.amount || 0) + (+t.fee || 0));
+  let spent = 0;
+  for (const t of tx || []) {
+    if (!t || t.type !== 'expense' || t.rec) continue;
+    if (ids && !ids.has(t.acc)) continue;
+    for (const n of occurrences(t, start, today)) {
+      if (n >= start && n <= today) spent += amountOf(t);
+    }
+  }
+  return { spent: round2(spent), days, perDay: spent / days };
+}
+function projectPace(opts) {
+  const balance = opts.balance || [];
+  const from = opts.from;
+  const today = opts.today;
+  const payday = opts.payday;
+  if (payday == null || !(payday > today)) return { ok: false, reason: 'no-payday', alert: false, runsOut: null };
+  if (today < from || payday - from >= balance.length) return { ok: false, reason: 'range', alert: false, runsOut: null };
+  const pace = Math.max(0, Number(opts.pacePerDay) || 0);
+  const line = Math.max(Number(opts.buffer) || 0, 0);
+  let runsOut = null;
+  for (let d = today + 1; d <= payday; d++) {
+    const projected = balance[d - from] - pace * (d - today);
+    if (runsOut == null && projected < line - 1e-9) {
+      runsOut = { day: d, balance: round2(projected), shortfall: round2(line - projected), daysBefore: payday - d };
+    }
+  }
+  return {
+    ok: true,
+    payday,
+    pacePerDay: pace,
+    line,
+    atPayday: round2(balance[payday - from] - pace * (payday - today)),
+    runsOut,
+    alert: !!runsOut
+  };
+}
+function paceAlertCopy(result, formatMoney) {
+  if (!result || !result.runsOut) return '';
+  const money = formatMoney(result.runsOut.shortfall);
+  const n = result.runsOut.daysBefore;
+  const when = n === 0 ? 'on payday' : (n === 1 ? '1 day before payday' : n + ' days before payday');
+  return "At this pace you'll be " + money + ' short ' + when;
+}
+
+/* ---------- local repair and snapshots ---------- */
+function repairBudget(raw) {
+  const issues = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, repaired: false, issues: ['not an object'], state: null };
+  let st;
+  try { st = JSON.parse(JSON.stringify(raw)); }
+  catch (e) { return { ok: false, repaired: false, issues: ['not serializable'], state: null }; }
+  if (!st.meta || typeof st.meta !== 'object' || Array.isArray(st.meta)) { st.meta = { demo: false, created: Date.now() }; issues.push('meta'); }
+  if (!st.settings || typeof st.settings !== 'object' || Array.isArray(st.settings)) { st.settings = {}; issues.push('settings'); }
+  if (!Array.isArray(st.accounts)) { st.accounts = []; issues.push('accounts'); }
+  const accounts = st.accounts.filter(a => a && typeof a === 'object' && a.id && a.name);
+  if (accounts.length !== st.accounts.length) issues.push('accounts dropped');
+  st.accounts = accounts;
+  if (!st.accounts.length) return { ok: false, repaired: false, issues: issues.concat(['no accounts']), state: null };
+  const ids = new Set(st.accounts.map(a => a.id));
+  if (!Array.isArray(st.tx)) { st.tx = []; issues.push('tx'); }
+  const tx = st.tx.filter(t => t && typeof t === 'object' && (t.type === 'income' || t.type === 'expense') && Number(t.amount) > 0 && typeof t.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.date) && ids.has(t.acc));
+  if (tx.length !== st.tx.length) issues.push('tx dropped');
+  st.tx = tx;
+  if (!Array.isArray(st.goals)) { st.goals = []; issues.push('goals'); }
+  else {
+    const goals = st.goals.filter(g => g && g.id && g.name && Number(g.target) > 0);
+    if (goals.length !== st.goals.length) issues.push('goals dropped');
+    st.goals = goals;
+  }
+  if (!Array.isArray(st.ious)) { st.ious = []; issues.push('ious'); }
+  else {
+    const ious = st.ious.filter(i => i && i.id && i.who && (i.dir === 'owed' || i.dir === 'owe') && Number(i.amount) > 0);
+    if (ious.length !== st.ious.length) issues.push('ious dropped');
+    st.ious = ious;
+  }
+  if (!Array.isArray(st.people)) { st.people = []; issues.push('people'); }
+  else st.people = st.people.filter(p => typeof p === 'string' && p.trim());
+  if (!st.crypto || typeof st.crypto !== 'object' || Array.isArray(st.crypto)) {
+    st.crypto = { coins: [], trades: [], dca: [], target: {}, manual: {}, snaps: [] };
+    issues.push('crypto');
+  }
+  return { ok: true, repaired: issues.length > 0, issues, state: st };
+}
+function pushSnapshot(list, entry, limit) {
+  const cap = limit || 3;
+  const prev = Array.isArray(list) ? list.slice() : [];
+  if (!entry || entry.data == null) return prev.slice(-cap);
+  let stamp;
+  try { stamp = JSON.stringify(entry.data); }
+  catch (e) { return prev.slice(-cap); }
+  if (prev.length && JSON.stringify(prev[prev.length - 1].data) === stamp) return prev.slice(-cap);
+  prev.push({ at: entry.at, data: JSON.parse(stamp) });
+  return prev.slice(-cap);
+}
+function restoreSnapshot(list) {
+  const rows = Array.isArray(list) ? list : [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const repaired = repairBudget(rows[i] && rows[i].data);
+    if (repaired.ok) return { snapshot: rows[i], state: repaired.state, issues: repaired.issues };
+  }
+  return null;
+}
+
+/* ---------- cloud sync decision (no network) ---------- */
+function planSync(s) {
+  s = s || {};
+  if (!s.remoteExists) return { action: 'upload' };
+  const localDirty = (s.localRev || 0) > (s.syncedRev || 0);
+  const remoteNewer = (s.remoteUpdatedAt || 0) > (s.syncedAt || 0);
+  if (localDirty && remoteNewer) return { action: 'conflict' };
+  if (remoteNewer) return { action: 'download' };
+  if (localDirty) return { action: 'upload' };
+  return { action: 'noop' };
+}

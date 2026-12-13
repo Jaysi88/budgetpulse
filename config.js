@@ -8,7 +8,16 @@ const APP = {
   shortName: 'CrewPulse',
   tagline: 'Offline budget calendar'
 };
-const APP_CACHE_VERSION = 6;
+const APP_CACHE_VERSION = 7;
+/* Cloud sync is off until both values are filled in. Leave them empty to stay fully offline.
+   Use the anon (publishable) key only. Never put a service-role or secret key here. */
+const SUPABASE_URL = '';
+const SUPABASE_ANON_KEY = '';
+function syncConfigured() {
+  const url = String(SUPABASE_URL || '').trim();
+  const key = String(SUPABASE_ANON_KEY || '').trim();
+  return /^https:\/\/[a-z0-9.-]+\.supabase\.co\/?$/i.test(url) && key.length >= 20;
+}
 function appSlug() {
   return String(APP.shortName || APP.name || 'app').toLowerCase().replace(/[^a-z0-9]+/g, '') || 'app';
 }
@@ -24,8 +33,8 @@ function appManifest() {
     scope: './',
     display: 'standalone',
     orientation: 'portrait',
-    background_color: '#150a35',
-    theme_color: '#1b0d45',
+    background_color: '#12110f',
+    theme_color: '#12110f',
     icons: [
       { src: 'icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
       { src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' }

@@ -13,7 +13,7 @@ function balanceChart(current, scenario, from) {
   const y = v => top + (1 - (v - mn) / (mx - mn)) * (H - top - bot);
   const path = arr => arr.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
   const y0 = mn < 0 && mx > 0 ? y(0) : null;
-  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Projected balance, current plan and what-if">${y0 == null ? '' : `<line x1="${padX}" x2="${W - padX}" y1="${y0.toFixed(1)}" y2="${y0.toFixed(1)}" stroke="rgba(255,255,255,.25)" stroke-dasharray="3 3"/>`}<path d="${path(current)}" fill="none" stroke="#b9b0dc" stroke-width="2"/><path d="${path(scenario)}" fill="none" stroke="#ff7ac8" stroke-width="2.5"/><text x="${padX}" y="${H - 4}" fill="#b9b0dc" font-size="10">${fmtDate(from)}</text><text x="${W - padX}" y="${H - 4}" text-anchor="end" fill="#b9b0dc" font-size="10">${fmtDate(from + current.length - 1)}</text><text x="${W - padX}" y="12" text-anchor="end" fill="#fff" font-size="11">${short(scenario[scenario.length - 1])}</text></svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Projected balance, current plan and what-if">${y0 == null ? '' : `<line x1="${padX}" x2="${W - padX}" y1="${y0.toFixed(1)}" y2="${y0.toFixed(1)}" stroke="currentColor" stroke-opacity=".35" stroke-dasharray="3 3"/>`}<path d="${path(current)}" fill="none" stroke="currentColor" stroke-opacity=".45" stroke-width="1.5"/><path d="${path(scenario)}" fill="none" stroke="#8a6232" stroke-width="2"/><text x="${padX}" y="${H - 4}" fill="currentColor" font-size="10">${fmtDate(from)}</text><text x="${W - padX}" y="${H - 4}" text-anchor="end" fill="currentColor" font-size="10">${fmtDate(from + current.length - 1)}</text><text x="${W - padX}" y="12" text-anchor="end" fill="currentColor" font-size="11">${short(scenario[scenario.length - 1])}</text></svg>`;
 }
 
 function viewWhatIf() {
@@ -30,17 +30,17 @@ function viewWhatIf() {
     : delta < 0 ? `The lowest balance drops by ${fmt(-delta)}.`
     : `The lowest balance rises by ${fmt(delta)}.`;
   const draft = ui.wifForm || { type: 'expense', amount: '', cur: disp(), cat: 'debt', freq: 'monthly', date: fd(t0), note: '', acc: ui.acc !== 'all' ? ui.acc : state.accounts[0].id, end: '' };
-  const cats = Object.keys(CATS).map(k => `<option value="${k}" ${k === draft.cat ? 'selected' : ''}>${CATS[k].e} ${CATS[k].l}</option>`).join('');
-  const rows = extra.map(item => `<div class="item"><div class="ei">${CATS[item.cat] ? CATS[item.cat].e : '✎'}</div><div class="grow"><div class="t">${esc(item.note || (CATS[item.cat] && CATS[item.cat].l) || 'Change')}</div><div class="s">${item.type === 'income' ? 'Income' : 'Expense'} · ${item.rec ? '🔁 ' + FREQ[item.rec.freq] : 'One time'} · ${fmtDate(pd(item.date))}</div></div><div class="amt ${item.type === 'income' ? 'pos' : 'neg'}">${item.type === 'income' ? '+' : '−'}${fmt(item.amount, undefined, item.cur)}</div><button class="iconbtn" data-a="wifdel" data-id="${item.id}" aria-label="Remove">✕</button></div>`).join('');
-  return `<button class="btn sm" data-a="screenback">‹ Back</button>
-  <h2 style="margin-top:10px">What-if</h2>
+  const cats = Object.keys(CATS).map(k => `<option value="${k}" ${k === draft.cat ? 'selected' : ''}>${CATS[k].l}</option>`).join('');
+  const rows = extra.map(item => `<div class="item"><div class="ei">${CATS[item.cat] ? esc(CATS[item.cat].l.slice(0, 1)) : '—'}</div><div class="grow"><div class="t">${esc(item.note || (CATS[item.cat] && CATS[item.cat].l) || 'Change')}</div><div class="s">${item.type === 'income' ? 'Income' : 'Expense'} · ${item.rec ? FREQ[item.rec.freq] : 'One time'} · ${fmtDate(pd(item.date))}</div></div><div class="amt ${item.type === 'income' ? 'pos' : 'neg'}">${item.type === 'income' ? '+' : '−'}${fmt(item.amount, undefined, item.cur)}</div><button class="iconbtn" data-a="wifdel" data-id="${item.id}" aria-label="Remove">Remove</button></div>`).join('');
+  return `<button class="btn sm" data-a="screenback">Back</button>
+  <h2 style="margin-top:16px">What-if</h2>
   <p class="small muted">Try a pay cut, a new loan, a big purchase or an extra remittance. This sandbox is not saved and does not change your calendar.</p>
   <div class="glass">
     <div class="row between small"><span>Current plan low</span><b>${fmt(lowB.balance)} · ${fmtDate(lowB.day)}</b></div>
     <div class="row between small" style="margin-top:4px"><span>With this scenario</span><b class="${delta < -0.5 ? 'neg' : delta > 0.5 ? 'pos' : ''}">${fmt(lowA.balance)} · ${fmtDate(lowA.day)}</b></div>
     <div class="small muted" style="margin:6px 0">${cmp} Looking ${WIF_LOW} days ahead. The line shows ${WIF_CHART} days.</div>
     ${balanceChart(curLine, altLine, t0)}
-    <div class="legend"><span><i style="background:#b9b0dc"></i>Current plan</span><span><i style="background:#ff7ac8"></i>What-if</span></div>
+    <div class="legend"><span><i style="background:currentColor;opacity:.45"></i>Current plan</span><span><i style="background:#8a6232"></i>What-if</span></div>
   </div>
   <div class="glass"><h2>Scenario</h2>${rows || '<p class="muted small">No hypothetical changes yet.</p>'}
     ${extra.length ? '<button class="btn sm" data-a="wifclear">Clear scenario</button>' : ''}
@@ -120,8 +120,8 @@ function viewAlloc() {
   const lines = d.lines.map((l, i) => `<div class="item" style="align-items:flex-start"><div class="grow"><div class="t">${esc(l.label)}</div><div class="s">${esc(l.detail)}</div>
       <div class="row" style="margin-top:6px"><input data-alloc="line" data-i="${i}" inputmode="decimal" value="${l.amount ? round2(l.amount) : ''}" aria-label="${esc(l.label)} amount" placeholder="0" style="max-width:140px" ${l.locked ? 'readonly' : ''}>
       ${l.locked ? '<span class="small muted">reserved</span>' : `<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-alloc="save" data-i="${i}" ${l.save ? 'checked' : ''}> Add</label>`}</div></div></div>`).join('');
-  return `<button class="btn sm" data-a="screenback">‹ Back</button>
-  <h2 style="margin-top:10px">Split a payday</h2>
+  return `<button class="btn sm" data-a="screenback">Back</button>
+  <h2 style="margin-top:16px">Split a payday</h2>
   <p class="small muted">Bills, then family, then savings goals, then crypto. Edit any amount. Ticked lines are saved as planned expenses. Bills already on the calendar are not added again.</p>
   <div class="glass">
     <label class="f">Amount to split (${esc(disp())})</label>
@@ -129,7 +129,7 @@ function viewAlloc() {
     <div class="small muted" style="margin-top:6px">${d.pay ? `Next payday ${fmtDate(d.pay)} (${rel(d.pay)}).` : 'No payday found — using the next 30 days.'} Goals and DCA are scaled to that stretch.</div>
     <label class="f">Date for new planned items</label><input type="date" data-alloc="date" value="${d.date}">
     <label class="f">Account</label><select data-alloc="acc">${state.accounts.map(a => `<option value="${a.id}" ${a.id === d.acc ? 'selected' : ''}>${esc(a.name)} (${a.cur})</option>`).join('')}</select>
-    <div id="allocLeft" class="${left < 0 ? 'neg' : 'pos'}" style="font-weight:800;margin-top:10px">${left < 0 ? 'Over by ' + fmt(-left) : 'Left to spend ' + fmt(left)}</div>
+    <div id="allocLeft" class="${left < 0 ? 'neg' : 'pos'}" style="font-family:var(--serif);font-size:28px;margin-top:16px">${left < 0 ? 'Over by ' + fmt(-left) : 'Left to spend ' + fmt(left)}</div>
   </div>
   <div class="glass">${lines}</div>
   <div class="row"><button class="btn grow" data-a="allocagain">Suggest again</button><button class="btn primary grow" data-a="allocsave">Save ticked items</button></div>`;
@@ -195,7 +195,7 @@ function viewCsv() {
   const bad = c.preview.filter(r => r.errors.length).length;
   const shown = c.preview.slice(0, 40);
   const accCur = (accOf(c.acc) || {}).cur || disp();
-  const preview = shown.map(row => `<label class="previewrow"><input type="checkbox" data-csv="use" data-i="${row.index}" ${row.use ? 'checked' : ''} ${row.errors.length ? 'disabled' : ''}><div class="grow"><div class="t">${esc(row.description || '(no description)')}</div><div class="s">${row.date ? fmtDay(row.date) : 'Date not read'} · ${row.type}${row.duplicate ? ' · <span class="tag">Possible duplicate</span>' : ''}${row.errors.length ? ' · <span class="tag bad">' + esc(row.errors.join(', ')) + '</span>' : ''}</div></div><b class="${row.type === 'income' ? 'pos' : 'neg'}">${row.amount ? fmt(row.amount, undefined, (row.currency && CURS.includes(row.currency)) ? row.currency : accCur) : ''}</b></label>`).join('');
+  const preview = shown.map(row => `<label class="previewrow"><input type="checkbox" data-csv="use" data-i="${row.index}" ${row.use ? 'checked' : ''} ${row.errors.length ? 'disabled' : ''}><div class="grow"><div class="t">${esc(row.description || '(no description)')}</div><div class="s">${row.date ? fmtDay(row.date) : 'Date not read'} · ${row.type}${row.duplicate ? ' · <span class="tag">Possible duplicate</span>' : ''}${row.errors.length ? ' · <span class="tag bad">' + esc(row.errors.join(', ')) + '</span>' : ''}</div></div><b class="${row.type === 'income' ? 'pos' : 'neg'}">${row.amount ? fmt(row.amount, undefined, (row.currency && currencyList().includes(row.currency)) ? row.currency : accCur) : ''}</b></label>`).join('');
   return `<button class="btn sm" data-a="screenback">‹ Back</button>
   <h2 style="margin-top:10px">Import a bank CSV</h2>
   <div class="glass">
@@ -223,7 +223,7 @@ function importCsvRows() {
   let n = 0;
   for (const row of c.preview) {
     if (!row.use || row.errors.length) continue;
-    const cur = row.currency && CURS.includes(row.currency) ? row.currency : acc.cur;
+    const cur = row.currency && currencyList().includes(row.currency) ? row.currency : acc.cur;
     state.tx.push({ id: uid(), skip: [], type: row.type, amount: row.amount, cur, cat: row.type === 'income' ? 'inother' : 'other', acc: acc.id, date: row.date, note: (row.description || '').slice(0, 60), rec: null, imported: true });
     n++;
   }

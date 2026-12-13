@@ -3,41 +3,50 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
-<meta name="theme-color" content="#180b3e">
+<meta name="theme-color" content="#f3efe6">
 <meta name="description" content="">
 <meta name="apple-mobile-web-app-title" content="">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <title></title>
+<script>
+try {
+  var savedTheme = localStorage.getItem('budgetpulse.theme');
+  if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.setAttribute('data-theme', savedTheme);
+  var dark = savedTheme === 'dark' || (!savedTheme && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  var themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.content = dark ? '#12110f' : '#f3efe6';
+} catch (e) {}
+</script>
 <script src="config.js"></script>
 <script>document.title = APP.name; document.querySelector('meta[name="description"]').content = APP.tagline; document.querySelector('meta[name="apple-mobile-web-app-title"]').content = APP.shortName;</script>
-<script>if(/Android/i.test(navigator.userAgent))document.documentElement.classList.add("lowfx")</script>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="bg" aria-hidden="true"></div>
 <div id="app" class="app">
   <header class="top">
-    <div class="brand"><span class="logo">◔</span><div><h1 id="appName"></h1><small id="subtitle"></small></div></div>
+    <div class="brand"><span class="logo" id="logoMark"></span><div><h1 id="appName"></h1><small id="subtitle"></small></div></div>
     <div id="netbadge" class="badge" hidden>Offline</div>
   </header>
-  <script>document.getElementById('appName').textContent = APP.name; document.getElementById('subtitle').textContent = APP.tagline;</script>
+  <script>document.getElementById('appName').textContent = APP.name; document.getElementById('subtitle').textContent = APP.tagline; document.getElementById('logoMark').textContent = (APP.shortName || APP.name || 'A').slice(0, 1);</script>
+  <button id="updateBanner" class="update-banner" type="button" hidden>New version available, tap to update</button>
   <main id="view"></main>
 </div>
 <button id="fab" class="fab" data-a="fabadd" aria-label="Add transaction">+</button>
 <nav class="nav" id="nav">
-  <button data-a="tab" data-tab="home"><i>🏠</i><span>Home</span></button>
-  <button data-a="tab" data-tab="people"><i>👨‍👩‍👦</i><span>People</span></button>
-  <button data-a="tab" data-tab="crypto"><i>₿</i><span>Crypto</span></button>
-  <button data-a="tab" data-tab="coach"><i>🧠</i><span>Coach</span></button>
-  <button data-a="tab" data-tab="settings"><i>⚙️</i><span>Settings</span></button>
+  <button data-a="tab" data-tab="home"><span>Home</span></button>
+  <button data-a="tab" data-tab="people"><span>People</span></button>
+  <button data-a="tab" data-tab="crypto"><span>Crypto</span></button>
+  <button data-a="tab" data-tab="coach"><span>Coach</span></button>
+  <button data-a="tab" data-tab="settings"><span>Settings</span></button>
 </nav>
 <div id="sheetRoot"></div>
 <div id="toast" class="toast" role="status"></div>
 <script src="logic.js"></script>
 <script src="crypto.js"></script>
 <script src="tools.js"></script>
+<script src="sync.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
