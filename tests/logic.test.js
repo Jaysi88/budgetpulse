@@ -1,5 +1,5 @@
 'use strict';
-/* Pure-logic tests for CrewPulse. No browser, no network. */
+/* Pure-logic tests for BalanceLeft. No browser, no network. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
@@ -420,12 +420,12 @@ test('backup reminder is due after 30 days and waits out a snooze', () => {
 });
 
 test('the app name, short name and tagline live in one constant', () => {
-  assert.strictEqual(APP.name, 'CrewPulse');
-  assert.strictEqual(APP.shortName, 'CrewPulse');
+  assert.strictEqual(APP.name, 'BalanceLeft');
+  assert.strictEqual(APP.shortName, 'BalanceLeft');
   assert.ok(APP.tagline && APP.tagline.length > 3);
-  assert.strictEqual(appSlug(), 'crewpulse');
-  assert.strictEqual(APP_CACHE_VERSION, 7);
-  assert.strictEqual(appCacheName(), 'crewpulse-v7');
+  assert.strictEqual(appSlug(), 'balanceleft');
+  assert.strictEqual(APP_CACHE_VERSION, 8);
+  assert.strictEqual(appCacheName(), 'balanceleft-v8');
   const manifest = appManifest();
   assert.ok(manifest.name.includes(APP.name));
   assert.strictEqual(manifest.short_name, APP.shortName);
@@ -442,6 +442,7 @@ test('first-load manifest, page and service worker follow the same name and rela
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
   const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
   assert.ok(!html.includes('BudgetPulse'), 'page still says BudgetPulse');
+  assert.ok(!html.includes('CrewPulse'), 'page still says CrewPulse');
   assert.ok(html.includes('config.js'));
   assert.ok(!/href="\//.test(html) && !/src="\//.test(html), 'absolute asset paths');
   assert.ok(sw.includes("importScripts('config.js')"));
@@ -449,9 +450,26 @@ test('first-load manifest, page and service worker follow the same name and rela
   assert.ok(!sw.includes('budgetpulse-v'));
   assert.ok(sw.includes('logic.js') && sw.includes('tools.js') && sw.includes('sync.js'));
   assert.ok(html.includes('sync.js'));
-  assert.ok(html.includes('New version available, tap to update'));
-  assert.ok(sw.includes('SKIP_WAITING'));
-  assert.ok(!/addEventListener\('install'[\s\S]{0,600}skipWaiting\(/.test(sw), 'install must not skip waiting');
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  assert.ok(readme.includes('BalanceLeft'));
+  assert.ok(!readme.includes('CrewPulse'));
+  assert.ok(readme.includes('budgetpulse.*'));
+});
+
+test('an update takes over on the next open and still falls back to cache offline', () => {
+  const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
+  const app = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+  assert.ok(/addEventListener\('install'[\s\S]{0,500}skipWaiting\(/.test(sw), 'install must skip waiting');
+  assert.ok(sw.includes('clients.claim()'));
+  assert.ok(sw.includes("mode === 'navigate'"));
+  assert.ok(sw.includes('.catch(') && sw.includes("caches.match('index.html')"));
+  assert.ok(app.includes("updateViaCache: 'none'"));
+  assert.ok(app.includes('visibilitychange'));
+  assert.ok(app.includes('.update()'));
+  assert.ok(app.includes('controllerchange'));
+  assert.ok(app.includes('budgetpulse.sw-reload'));
+  assert.ok(app.includes("'budgetpulse.v1'"));
+  assert.ok(app.includes('swReloaded'));
 });
 
 const RATES = { USD: 1, SGD: 1.3, MYR: 4.13, AED: 3.6725, MMK: 4500 };

@@ -1,5 +1,5 @@
 'use strict';
-/* CrewPulse — offline-first budget calendar. No libraries, no backend.
+/* BalanceLeft — offline-first budget calendar. No libraries, no backend.
    Date helpers and projection math live in logic.js. Storage keys stay budgetpulse.* so existing phones keep their data. */
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1032,33 +1032,27 @@ async function refreshRates(manual) {
   }
 }
 let swReg = null;
-function showUpdateBanner(on) { const b = $('#updateBanner'); if (b) b.hidden = !on; }
+const SW_RELOAD_KEY = 'budgetpulse.sw-reload';
 if ('serviceWorker' in navigator) {
-  let hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) location.reload(); });
-  const watch = worker => {
-    if (!worker) return;
-    worker.addEventListener('statechange', () => {
-      if (worker.state === 'installed') {
-        if (navigator.serviceWorker.controller) showUpdateBanner(true);
-        else worker.postMessage({ type: 'SKIP_WAITING' });
-      }
-      if (worker.state === 'activated') setSw('Ready offline');
-    });
-  };
-  addEventListener('load', () => navigator.serviceWorker.register('sw.js').then(reg => {
-    swReg = reg;
-    if (reg.waiting && navigator.serviceWorker.controller) showUpdateBanner(true);
-    if (reg.installing) watch(reg.installing);
-    reg.addEventListener('updatefound', () => watch(reg.installing));
-    if (reg.active) setSw('Ready offline');
-  }).catch(() => setSw('Not available in this browser')));
-  const banner = $('#updateBanner');
-  if (banner) banner.addEventListener('click', () => {
-    const waiting = swReg && swReg.waiting;
-    if (waiting) waiting.postMessage({ type: 'SKIP_WAITING' });
-    else location.reload();
+  let swReloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swReloaded) return;
+    swReloaded = true;
+    try {
+      const last = Number(sessionStorage.getItem(SW_RELOAD_KEY) || 0);
+      if (Date.now() - last < 10000) return;
+      sessionStorage.setItem(SW_RELOAD_KEY, String(Date.now()));
+    } catch (e) {}
+    location.reload();
   });
+  const checkUpdate = reg => { if (reg && reg.update) reg.update().catch(() => {}); };
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+    swReg = reg;
+    checkUpdate(reg);
+    addEventListener('load', () => checkUpdate(reg));
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkUpdate(reg); });
+    if (reg.active) setSw('Ready offline');
+  }).catch(() => setSw('Not available in this browser'));
 } else setSw('Not supported');
 load(); render(); netBadge(); autoRefresh(); requestPersist();
 if (navigator.onLine && ratesAreStale()) refreshRates(false);

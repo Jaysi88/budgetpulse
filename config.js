@@ -1,14 +1,14 @@
 'use strict';
-/* CrewPulse branding. Change the name, short name and tagline here only.
+/* BalanceLeft branding. Change the name, short name and tagline here only.
    The page, service worker cache and manifest are all read from APP.
    manifest.webmanifest is the first-visit copy of appManifest() — tests keep them identical.
    Saved data stays under the existing budgetpulse.* storage keys so a rename does not wipe the phone. */
 const APP = {
-  name: 'CrewPulse',
-  shortName: 'CrewPulse',
+  name: 'BalanceLeft',
+  shortName: 'BalanceLeft',
   tagline: 'Offline budget calendar'
 };
-const APP_CACHE_VERSION = 7;
+const APP_CACHE_VERSION = 8;
 /* Cloud sync is off until both values are filled in. Leave them empty to stay fully offline.
    Use the anon (publishable) key only. Never put a service-role or secret key here. */
 const SUPABASE_URL = '';

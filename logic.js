@@ -1,5 +1,5 @@
 'use strict';
-/* Pure budget math for CrewPulse. No DOM, no storage.
+/* Pure budget math for BalanceLeft. No DOM, no storage.
    Loaded before crypto.js and app.js. Date helpers stay global on purpose. */
 
 const DAY = 86400000;
