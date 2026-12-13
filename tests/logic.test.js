@@ -16,19 +16,26 @@ function load(file, names) {
   return context.__ex;
 }
 
-load('config.js', ['APP', 'appSlug', 'appCacheName', 'appManifest']);
+load('config.js', ['APP', 'appSlug', 'appCacheName', 'appManifest', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'syncConfigured', 'APP_CACHE_VERSION']);
 load('logic.js', [
   'pd', 'fd', 'ymd', 'occurrences', 'projectSeries', 'cashForecast',
   'suggestAllocation', 'allocationLeft', 'applyRecurEdit', 'applyRecurDelete',
   'parseCsv', 'guessCsvMap', 'parseFlexDate', 'interpretCsvRows', 'markDuplicates',
-  'validateBackup', 'mergeBackup', 'backupIsDue', 'round2', 'parseMoney'
+  'validateBackup', 'mergeBackup', 'backupIsDue', 'round2', 'parseMoney',
+  'convertAmount', 'parseOpenEr', 'mergeLiveRates', 'currencyCodes',
+  'repairBudget', 'pushSnapshot', 'restoreSnapshot', 'planSync',
+  'spendingPace', 'projectPace', 'paceAlertCopy'
 ]);
 
 const L = context.__ex;
 const {
   pd, fd, occurrences, projectSeries, cashForecast, suggestAllocation, allocationLeft,
   applyRecurEdit, applyRecurDelete, parseCsv, guessCsvMap, parseFlexDate, interpretCsvRows,
-  markDuplicates, validateBackup, mergeBackup, backupIsDue, parseMoney, APP, appSlug, appCacheName, appManifest
+  markDuplicates, validateBackup, mergeBackup, backupIsDue, parseMoney, APP, appSlug, appCacheName, appManifest,
+  SUPABASE_URL, SUPABASE_ANON_KEY, syncConfigured, APP_CACHE_VERSION,
+  convertAmount, parseOpenEr, mergeLiveRates, currencyCodes, round2,
+  repairBudget, pushSnapshot, restoreSnapshot, planSync,
+  spendingPace, projectPace, paceAlertCopy
 } = L;
 /* Values built inside the vm have a different prototype, so compare by JSON. */
 function same(actual, expected) {
@@ -417,7 +424,8 @@ test('the app name, short name and tagline live in one constant', () => {
   assert.strictEqual(APP.shortName, 'CrewPulse');
   assert.ok(APP.tagline && APP.tagline.length > 3);
   assert.strictEqual(appSlug(), 'crewpulse');
-  assert.strictEqual(appCacheName(), 'crewpulse-v6');
+  assert.strictEqual(APP_CACHE_VERSION, 7);
+  assert.strictEqual(appCacheName(), 'crewpulse-v7');
   const manifest = appManifest();
   assert.ok(manifest.name.includes(APP.name));
   assert.strictEqual(manifest.short_name, APP.shortName);
@@ -439,7 +447,154 @@ test('first-load manifest, page and service worker follow the same name and rela
   assert.ok(sw.includes("importScripts('config.js')"));
   assert.ok(sw.includes('appCacheName()'));
   assert.ok(!sw.includes('budgetpulse-v'));
-  assert.ok(sw.includes('logic.js') && sw.includes('tools.js'));
+  assert.ok(sw.includes('logic.js') && sw.includes('tools.js') && sw.includes('sync.js'));
+  assert.ok(html.includes('sync.js'));
+  assert.ok(html.includes('New version available, tap to update'));
+  assert.ok(sw.includes('SKIP_WAITING'));
+  assert.ok(!/addEventListener\('install'[\s\S]{0,600}skipWaiting\(/.test(sw), 'install must not skip waiting');
+});
+
+const RATES = { USD: 1, SGD: 1.3, MYR: 4.13, AED: 3.6725, MMK: 4500 };
+
+test('amounts convert between currencies using USD-based rates', () => {
+  assert.strictEqual(convertAmount(100, 'USD', 'MMK', RATES), 450000);
+  assert.strictEqual(convertAmount(4500, 'MMK', 'USD', RATES), 1);
+  assert.strictEqual(convertAmount(100, 'SGD', 'MYR', RATES), round2(100 / 1.3 * 4.13));
+  assert.strictEqual(convertAmount(10, 'usd', 'USD', RATES), 10);
+  assert.strictEqual(convertAmount(50, 'AED', 'AED', RATES), 50);
+  assert.strictEqual(convertAmount(10, 'THB', 'USD', RATES), null);
+  assert.strictEqual(convertAmount('nope', 'USD', 'SGD', RATES), 0);
+});
+
+test('a live rate feed is parsed and manual overrides are kept', () => {
+  const parsed = parseOpenEr({
+    result: 'success',
+    base_code: 'USD',
+    time_last_update_unix: Date.UTC(2026, 11, 12) / 1000,
+    rates: { USD: 1, MMK: 2100, SGD: 1.27, xxx: 0, 'nope!': 4 }
+  });
+  assert.strictEqual(parsed.ok, true);
+  assert.strictEqual(parsed.asOf, '2026-12-12');
+  assert.strictEqual(parsed.rates.MMK, 2100);
+  assert.strictEqual(parsed.rates.xxx, undefined);
+  assert.strictEqual(parseOpenEr({ result: 'error' }).ok, false);
+  const merged = mergeLiveRates(
+    { USD: 1, MMK: 4500, SGD: 1.3 },
+    { USD: 1, MMK: 2100, SGD: 1.28, AED: 3.67 },
+    { MMK: true }
+  );
+  assert.strictEqual(merged.MMK, 4500);
+  assert.strictEqual(merged.SGD, 1.28);
+  assert.strictEqual(merged.AED, 3.67);
+  assert.strictEqual(merged.USD, 1);
+  same(currencyCodes(['thb', 'SGD', 'no', 'JPY']), ['USD', 'SGD', 'AED', 'MYR', 'MMK', 'THB', 'JPY']);
+});
+
+test('spending pace ignores repeating bills and projectPace names the shortfall', () => {
+  const today = pd('2026-06-10');
+  const tx = [
+    { type: 'expense', amount: 120, acc: 'a', date: '2026-06-08', rec: null },
+    { type: 'expense', amount: 120, acc: 'a', date: '2026-06-09', rec: null },
+    { type: 'expense', amount: 120, acc: 'a', date: '2026-06-10', rec: null },
+    { type: 'expense', amount: 500, acc: 'a', date: '2026-06-07', rec: { freq: 'monthly', end: '' } },
+    { type: 'income', amount: 2000, acc: 'a', date: '2026-06-09', rec: null },
+    { type: 'expense', amount: 80, acc: 'b', date: '2026-06-10', rec: null }
+  ];
+  const pace = spendingPace(tx, { today, days: 5, accountIds: ['a'] });
+  assert.strictEqual(pace.spent, 360);
+  assert.strictEqual(pace.perDay, 72);
+  const payday = pd('2026-06-20');
+  const balance = new Array(payday - today + 1).fill(480);
+  const result = projectPace({ balance, from: today, today, payday, pacePerDay: 120, buffer: 0 });
+  assert.strictEqual(result.alert, true);
+  assert.strictEqual(fd(result.runsOut.day), '2026-06-15');
+  assert.strictEqual(result.runsOut.shortfall, 120);
+  assert.strictEqual(result.runsOut.daysBefore, 5);
+  assert.strictEqual(paceAlertCopy(result, n => '$' + n), "At this pace you'll be $120 short 5 days before payday");
+});
+
+test('a scheduled drop below the buffer is a shortfall even with no extra pace', () => {
+  const today = pd('2026-06-01');
+  const payday = pd('2026-06-09');
+  const balance = [];
+  for (let d = today; d <= payday; d++) balance.push(d < today + 3 ? 500 : 80);
+  const result = projectPace({ balance, from: today, today, payday, pacePerDay: 0, buffer: 100 });
+  assert.strictEqual(fd(result.runsOut.day), '2026-06-04');
+  assert.strictEqual(result.runsOut.daysBefore, 5);
+  assert.strictEqual(result.runsOut.shortfall, 20);
+  assert.strictEqual(paceAlertCopy(result, n => '$' + n), "At this pace you'll be $20 short 5 days before payday");
+  const safe = projectPace({ balance: [500, 500, 500, 500, 500, 500], from: today, today, payday: today + 5, pacePerDay: 0, buffer: 100 });
+  assert.strictEqual(safe.alert, false);
+  assert.strictEqual(paceAlertCopy(safe, n => '$' + n), '');
+  assert.strictEqual(projectPace({ balance: [10], from: today, today, payday: null, pacePerDay: 1, buffer: 0 }).ok, false);
+});
+
+test('a negative balance alerts even when the buffer is below zero', () => {
+  const today = pd('2026-06-01');
+  const payday = today + 3;
+  const result = projectPace({ balance: [50, 50, 50, -10], from: today, today, payday, pacePerDay: 0, buffer: -100 });
+  assert.strictEqual(result.alert, true);
+  assert.strictEqual(result.runsOut.daysBefore, 0);
+  assert.strictEqual(paceAlertCopy(result, n => '$' + n), "At this pace you'll be $10 short on payday");
+});
+
+test('damaged saved data is repaired, and an unusable copy falls back to a snapshot', () => {
+  const fixed = repairBudget({
+    accounts: [{ id: 'a', name: 'Main' }, { name: 'Nope' }, null],
+    tx: [
+      { id: 't', type: 'expense', amount: 10, date: '2026-06-01', acc: 'a' },
+      { id: 'x', type: 'nope', amount: 5, date: '2026-06-01', acc: 'a' },
+      { id: 'y', type: 'expense', amount: 5, date: 'bad', acc: 'a' },
+      { id: 'z', type: 'expense', amount: 5, date: '2026-06-02', acc: 'missing' }
+    ],
+    goals: 'nope',
+    ious: [{ id: 'i', dir: 'owed', who: 'Ko', amount: 20 }, { id: 'bad' }]
+  });
+  assert.strictEqual(fixed.ok, true);
+  assert.strictEqual(fixed.repaired, true);
+  assert.strictEqual(fixed.state.accounts.length, 1);
+  assert.strictEqual(fixed.state.tx.length, 1);
+  assert.ok(Array.isArray(fixed.state.goals) && fixed.state.goals.length === 0);
+  assert.strictEqual(fixed.state.ious.length, 1);
+  assert.strictEqual(repairBudget(null).ok, false);
+  assert.strictEqual(repairBudget({ accounts: [] }).ok, false);
+  let list = [];
+  list = pushSnapshot(list, { at: 1, data: { accounts: [{ id: 'a', name: 'Main' }] } });
+  list = pushSnapshot(list, { at: 2, data: { accounts: [{ id: 'a', name: 'Main' }] } });
+  list = pushSnapshot(list, { at: 3, data: { accounts: [{ id: 'a', name: 'Two' }] } });
+  list = pushSnapshot(list, { at: 4, data: { accounts: [{ id: 'a', name: 'Three' }] } });
+  list = pushSnapshot(list, { at: 5, data: { accounts: [{ id: 'a', name: 'Four' }] } });
+  assert.strictEqual(list.length, 3);
+  assert.strictEqual(list[0].data.accounts[0].name, 'Two');
+  assert.strictEqual(list[2].data.accounts[0].name, 'Four');
+  const back = restoreSnapshot([
+    { at: 1, data: { accounts: [{ id: 'a', name: 'Main' }], tx: [] } },
+    { at: 2, data: 'corrupt' }
+  ]);
+  assert.strictEqual(back.state.accounts[0].name, 'Main');
+  assert.strictEqual(restoreSnapshot([{ at: 1, data: null }]), null);
+});
+
+test('sync uploads, downloads, or asks when both sides changed', () => {
+  assert.strictEqual(planSync({ localRev: 1, syncedRev: 0, remoteExists: false }).action, 'upload');
+  assert.strictEqual(planSync({ localRev: 2, syncedRev: 2, remoteUpdatedAt: 100, syncedAt: 100, remoteExists: true }).action, 'noop');
+  assert.strictEqual(planSync({ localRev: 3, syncedRev: 2, remoteUpdatedAt: 100, syncedAt: 100, remoteExists: true }).action, 'upload');
+  assert.strictEqual(planSync({ localRev: 2, syncedRev: 2, remoteUpdatedAt: 200, syncedAt: 100, remoteExists: true }).action, 'download');
+  assert.strictEqual(planSync({ localRev: 4, syncedRev: 2, remoteUpdatedAt: 200, syncedAt: 100, remoteExists: true }).action, 'conflict');
+});
+
+test('cloud sync stays off until a URL and anon key are set', () => {
+  assert.strictEqual(SUPABASE_URL, '');
+  assert.strictEqual(SUPABASE_ANON_KEY, '');
+  assert.strictEqual(syncConfigured(), false);
+  assert.ok(fs.existsSync(path.join(root, 'docs', 'SYNC.md')));
+  assert.ok(fs.existsSync(path.join(root, 'supabase', 'migrations')));
+  const sql = fs.readFileSync(fs.readdirSync(path.join(root, 'supabase', 'migrations')).map(f => path.join(root, 'supabase', 'migrations', f))[0], 'utf8');
+  assert.ok(/enable row level security/i.test(sql));
+  assert.ok(/auth\.uid\(\)/.test(sql));
+  assert.ok(/to authenticated/i.test(sql));
+  assert.ok(sql.includes('user_id'));
+  assert.ok(!sql.includes('sb_secret') && !/eyJ/.test(sql));
 });
 
 console.log(process.exitCode ? 'failed' : `passed ${passed}`);

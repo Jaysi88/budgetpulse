@@ -24,17 +24,40 @@ const FREQ = { daily: 'Daily', weekly: 'Weekly', biweekly: 'Every 2 weeks', mont
 const CURS = ['USD', 'SGD', 'MYR', 'AED', 'MMK'];
 
 /* ---------- storage ---------- */
-const KEY = 'budgetpulse.v1', AIKEY = 'budgetpulse.ai', CHATKEY = 'budgetpulse.chat';
+const KEY = 'budgetpulse.v1', AIKEY = 'budgetpulse.ai', CHATKEY = 'budgetpulse.chat', SNAPKEY = 'budgetpulse.snapshots', THEMEKEY = 'budgetpulse.theme';
 let state, ai, chat;
 const ls = { get: (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Storage full or blocked'); } } };
-const save = () => ls.set(KEY, state);
+function save(opts) {
+  state.meta = state.meta || {};
+  if (!opts || !opts.quiet) {
+    state.meta.localRev = (state.meta.localRev || 0) + 1;
+    state.meta.updatedAt = new Date().toISOString();
+  }
+  const check = repairBudget(state);
+  if (!check.ok) { toast('Save blocked. The data looked damaged.'); return; }
+  const prevOk = repairBudget(ls.get(KEY, null));
+  if (prevOk.ok) ls.set(SNAPKEY, pushSnapshot(ls.get(SNAPKEY, []), { at: Date.now(), data: prevOk.state }, 3));
+  state = migrate(check.state);
+  ls.set(KEY, state);
+}
 const saveAI = () => ls.set(AIKEY, ai);
 const saveChat = () => ls.set(CHATKEY, chat.slice(-30));
 
 const DEFAULT_RATES = { USD: 1, MMK: 4500, SGD: 1.3, MYR: 4.13, AED: 3.6725 };
 const RATE_CURS = ['MMK', 'SGD', 'MYR', 'AED'];
 const METHODS = ['Bank', 'KBZPay', 'WavePay', 'AYA Pay', 'Agent / hundi', 'Other'];
-const PCOL = ['#ff6b9d', '#54a0ff', '#feca57', '#3ddc97', '#c56cf0', '#ff9f43', '#48dbfb', '#fd79a8'];
+const PCOL = ['#8a6232', '#1f6b4a', '#5c564c', '#8d2433', '#3d4f45', '#a08050', '#6e6254', '#2c3a34'];
+function currencyList() {
+  const extra = (state && state.settings && state.settings.extraCurrencies) || [];
+  const used = [];
+  if (state) {
+    (state.accounts || []).forEach(a => { if (a && a.cur) used.push(a.cur); });
+    (state.tx || []).forEach(t => { if (t && t.cur) used.push(t.cur); });
+    (state.ious || []).forEach(i => { if (i && i.cur) used.push(i.cur); });
+    (state.goals || []).forEach(g => { if (g && g.cur) used.push(g.cur); });
+  }
+  return currencyCodes([].concat(extra, used));
+}
 
 function seedDemo() {
   const t = ymd(todayN());
@@ -90,6 +113,9 @@ function blank() {
 function migrate(st) {
   st.settings = Object.assign({ currency: 'USD', threshold: 300, sw: 1 }, st.settings || {});
   const s = st.settings; s.rates = Object.assign({}, DEFAULT_RATES, s.rates || {}); s.rates.USD = 1; s.thrCur = s.thrCur || s.currency; s.ratesCustom = s.ratesCustom || {}; if (!('ratesUpdated' in s)) s.ratesUpdated = null;
+  s.extraCurrencies = Array.isArray(s.extraCurrencies) ? s.extraCurrencies : [];
+  if (!s.ratesLive || typeof s.ratesLive !== 'object') s.ratesLive = null;
+  if (s.theme !== 'light' && s.theme !== 'dark' && s.theme !== 'system') s.theme = 'system';
   st.accounts.forEach(a => { a.cur = a.cur || s.currency; });
   st.tx = (st.tx || []).map(x => ({ skip: [], ...x }));
   st.ious = (st.ious || []).map(i => ({ payments: [], cur: s.currency, ...i }));
@@ -101,17 +127,43 @@ function migrate(st) {
   return st;
 }
 function load() {
-  state = ls.get(KEY, null);
-  if (!state || !state.accounts) { state = seedDemo(); save(); } else { migrate(state); }
+  const raw = ls.get(KEY, null);
+  if (!raw) state = seedDemo();
+  else {
+    const repaired = repairBudget(raw);
+    if (repaired.ok) state = repaired.state;
+    else {
+      const back = restoreSnapshot(ls.get(SNAPKEY, []));
+      state = back ? back.state : seedDemo();
+      state.meta = state.meta || {};
+      state.meta.restoredAt = Date.now();
+    }
+  }
+  migrate(state);
+  const repairedNow = repairBudget(state);
+  if (!repairedNow.ok) state = migrate(seedDemo());
+  else state = repairedNow.state;
+  migrate(state);
+  if (!raw || state.meta.restoredAt) save();
+  else if (JSON.stringify(raw) !== JSON.stringify(state)) save({ quiet: true });
   ai = Object.assign({ provider: 'xai', baseUrl: '', model: 'grok-4.7', key: '', profile: 'I support my parents back home and I am saving for a car. I plan to relocate to the UAE in 2027.' }, ls.get(AIKEY, {}));
   chat = ls.get(CHATKEY, []);
   if (state.meta.demo && !state.crypto.snaps.length && state.crypto.trades.some(t => t.demo)) { state.crypto.snaps = demoSnaps(); save(); }
+  applyTheme(state.settings.theme || 'system');
+  if (state.meta.restoredAt) toast('Restored a local snapshot. The latest save could not be read.');
 }
 
 /* ---------- currency ---------- */
 const disp = () => state.settings.currency;
 const rate = c => (state.settings.rates && state.settings.rates[c]) || 1;
-const conv = (n, from, to) => { to = to || disp(); from = from || to; return from === to ? n : n / rate(from) * rate(to); };
+const conv = (n, from, to) => {
+  to = to || disp(); from = from || to;
+  const rates = Object.assign({ USD: 1 }, (state.settings && state.settings.rates) || {});
+  if (!(Number(rates[from]) > 0)) rates[from] = 1;
+  if (!(Number(rates[to]) > 0)) rates[to] = 1;
+  const v = convertAmount(n, from, to, rates);
+  return v == null ? 0 : v;
+};
 const fmt = (n, dec, cur) => {
   const c = cur || disp(); const d = c === 'MMK' ? 0 : (dec ?? (Math.abs(n) % 1 === 0 ? 0 : 2));
   try { return new Intl.NumberFormat('en-US', { style: 'currency', currency: c, minimumFractionDigits: d, maximumFractionDigits: d }).format(n); } catch { return c + ' ' + n.toFixed(d); }
@@ -161,7 +213,7 @@ function monthTotals(ids, y, m) {
 const allIds = () => state.accounts.map(a => a.id);
 
 /* ---------- UI state ---------- */
-const ui = { tab: 'home', acc: 'all', y: 0, m: 0, ry: 0, rm: 0, coach: 'insights', busy: false, ptab: 'family', person: 'all', histN: 12, screen: null, whatIf: [], wifForm: null, allocDraft: null, csv: null, pendingBackup: null };
+const ui = { tab: 'home', acc: 'all', y: 0, m: 0, ry: 0, rm: 0, coach: 'insights', busy: false, ptab: 'family', person: 'all', histN: 12, screen: null, whatIf: [], wifForm: null, allocDraft: null, csv: null, pendingBackup: null, syncConflict: null };
 { const t = ymd(todayN()); ui.y = ui.ry = t.y; ui.m = ui.rm = t.m; }
 const curIds = () => ui.acc === 'all' ? allIds() : [ui.acc];
 const accName = id => (state.accounts.find(a => a.id === id) || { name: '?' }).name;
@@ -201,45 +253,70 @@ function viewHome() {
   let dip = null; for (let d = t; d <= t + 365; d++) if (bal(d) < thr) { dip = d; break; }
   const o = ymd(t), eom = bal(dayNum(o.y, o.m, dim(o.y, o.m)));
   let warn;
-  if (dip === t) warn = `<div class="warn red">⚠️ <div><b>Below your low-balance limit now.</b> ${fmt(cur)} is under ${fmt(thr)}. ${nextIncomeText(ids, t)}</div></div>`;
-  else if (dip) warn = `<div class="warn ${dip - t <= 14 ? 'red' : 'amber'}">⚠️ <div><b>Low balance ahead:</b> projected to drop under ${fmt(thr)} on ${fmtDate(dip)} (${rel(dip)}) — ${fmt(bal(dip))}.</div></div>`;
-  else warn = `<div class="warn green">✅ <div>Projected to stay above ${fmt(thr)} for the next 12 months.</div></div>`;
+  if (dip === t) warn = `<div class="warn red"><div><b>Below your limit now.</b> ${fmt(cur)} is under ${fmt(thr)}. ${nextIncomeText(ids, t)}</div></div>`;
+  else if (dip) warn = `<div class="warn ${dip - t <= 14 ? 'red' : 'amber'}"><div><b>Low balance ahead.</b> Projected under ${fmt(thr)} on ${fmtDate(dip)} (${rel(dip)}), at ${fmt(bal(dip))}.</div></div>`;
+  else warn = `<div class="warn green"><div>Projected to stay above ${fmt(thr)} for the next 12 months.</div></div>`;
   const up = eventsIn(t + 1, t + 7, ids), outS = up.filter(e => e.t.type === 'expense').reduce((s, e) => s + dAmt(e.t), 0), inS = up.filter(e => e.t.type === 'income').reduce((s, e) => s + dAmt(e.t), 0);
   let ious7 = 0; for (let d = t + 1; d <= t + 7; d++) ious7 += iouDueOn(d).length;
   const nx = up[0];
-  const banner = nx ? `<button class="glass banner" data-a="upcoming"><div class="ic">${CATS[nx.t.cat].e}</div><div class="grow"><div class="small muted">Next 7 days · ${up.length} item${up.length > 1 ? 's' : ''}${ious7 ? ` · ${ious7} IOU due` : ''}</div><b>${esc(titleOf(nx.t))} · ${nx.t.type === 'income' ? '+' : '−'}${fmt(conv(nx.t.amount, txCur(nx.t)))}</b><div class="small muted">${fmtDate(nx.n)} (${rel(nx.n)}) · out ${fmt(outS)}${inS ? ' · in ' + fmt(inS) : ''}</div></div><span class="muted">›</span></button>`
-    : `<button class="glass banner" data-a="upcoming"><div class="ic">🗓️</div><div class="grow"><b>Nothing due in the next 7 days</b><div class="small muted">${ious7 ? `${ious7} IOU due · tap to see` : 'Tap + to add a bill or payday.'}</div></div></button>`;
+  const banner = nx ? `<button class="banner" data-a="upcoming"><div class="ic">${esc(CATS[nx.t.cat].l.slice(0, 1))}</div><div class="grow"><div class="small muted">Next 7 days · ${up.length} item${up.length > 1 ? 's' : ''}${ious7 ? ` · ${ious7} IOU due` : ''}</div><b>${esc(titleOf(nx.t))} · ${nx.t.type === 'income' ? '+' : '−'}${fmt(conv(nx.t.amount, txCur(nx.t)))}</b><div class="small muted">${fmtDate(nx.n)} (${rel(nx.n)}) · out ${fmt(outS)}${inS ? ' · in ' + fmt(inS) : ''}</div></div><span class="muted">›</span></button>`
+    : `<button class="banner" data-a="upcoming"><div class="ic">—</div><div class="grow"><b>Nothing due in the next 7 days</b><div class="small muted">${ious7 ? `${ious7} IOU due` : 'Use + to add a bill or payday.'}</div></div></button>`;
   let cells = '';
   for (let n = gs; n <= ge; n++) {
     const od = ymd(n), inM = od.m === ui.m && od.y === ui.y, evs = eventsIn(n, n, ids), hasI = evs.some(e => e.t.type === 'income'), hasE = evs.some(e => e.t.type === 'expense'), hasQ = iouDueOn(n).length > 0;
     cells += `<button class="day ${status(bal(n))} ${inM ? '' : 'out'} ${n === t ? 'today' : ''} ${n < t ? 'past' : ''}" data-a="day" data-n="${n}" aria-label="${fmtDate(n)} projected ${Math.round(bal(n))}, free to spend ${Math.round(free(n))}"><span class="n">${od.d}</span><span class="b">${short(bal(n))}</span><span class="f">${short(free(n))}</span><span class="dots">${hasI ? '<i class="dot i"></i>' : ''}${hasE ? '<i class="dot e"></i>' : ''}${hasQ ? '<i class="dot q"></i>' : ''}</span></button>`;
   }
   const accChips = `<div class="chips"><button class="chip ${ui.acc === 'all' ? 'on' : ''}" data-a="acc" data-id="all">All accounts</button>${state.accounts.map(a => `<button class="chip ${ui.acc === a.id ? 'on' : ''}" data-a="acc" data-id="${a.id}">${esc(a.name)}${a.cur !== disp() ? ' · ' + a.cur : ''}</button>`).join('')}</div>`;
-  const demo = state.meta.demo ? `<div class="demo"><span>🧪 <b>Demo data</b> — sample numbers, not yours.</span><button class="btn sm danger" data-a="cleardemo">Clear demo data</button></div>` : '';
-  const backup = backupIsDue(state.meta, t, Date.now()) ? `<div class="warn amber">💾 <div><b>No backup in the last 30 days.</b> Save a copy in case this browser is cleared.<div class="row wrap" style="margin-top:8px"><button class="btn sm primary" data-a="expjson">Save backup</button><button class="btn sm" data-a="backuplater">Later</button></div></div></div>` : '';
-  const sel = ui.acc !== 'all' ? accOf(ui.acc) : null, native = sel && sel.cur !== disp() ? ` · ${fmt(conv(cur, disp(), sel.cur), undefined, sel.cur)}` : '';
-  const payLine = pay ? `Free to spend subtracts bills and remittances until payday · ${fmtDate(pay)} (${rel(pay)})` : 'No payday on the calendar · free to spend subtracts bills and remittances for 30 days';
-  return `${demo}${backup}${accChips}${banner}
-  <div class="glass"><div class="row between"><span class="muted small">Cleared today · ${ui.acc === 'all' ? 'All accounts' : esc(accName(ui.acc))}</span><button class="chip" style="padding:4px 10px;font-size:12px" data-a="setthr">Limit ${fmt(thr)} ✎</button></div>
-  <div class="split2"><div><div class="bal ${cur < thr ? 'neg' : ''}">${fmt(cur, 2)}</div><div class="small muted">In your accounts</div></div><div><div class="bal ${freeNow < 0 ? 'neg' : ''}">${fmt(freeNow, 2)}</div><div class="small muted">Free to spend</div></div></div>
-  <div class="small muted">${payLine}</div><div class="small muted">End of ${MONTHS[o.m]} projected: <b>${fmt(eom)}</b>${native}</div>${warn}</div>
-  <div class="tools"><button class="btn" data-a="screen" data-s="whatif">🧪 What-if</button><button class="btn" data-a="screen" data-s="alloc">💸 Split payday</button></div>
+  const demo = state.meta.demo ? `<div class="demo"><span><b>Sample figures.</b> Not your accounts.</span><button class="btn sm" data-a="cleardemo">Clear sample</button></div>` : '';
+  const backup = backupIsDue(state.meta, t, Date.now()) ? `<div class="warn amber"><div><b>No backup in the last 30 days.</b> Save a copy in case this browser is cleared.<div class="row wrap" style="margin-top:8px"><button class="btn sm primary" data-a="expjson">Save backup</button><button class="btn sm" data-a="backuplater">Later</button></div></div></div>` : '';
+  const sel = ui.acc !== 'all' ? accOf(ui.acc) : null, native = sel && sel.cur !== disp() ? fmt(conv(cur, disp(), sel.cur), undefined, sel.cur) : '';
+  const payLine = pay ? `Bills and remittances until payday are already taken out · ${fmtDate(pay)}` : 'No payday on the calendar. Bills for the next 30 days are taken out.';
+  return `${demo}${backup}${accChips}
+  <section class="hero">
+    <p class="kicker">Free to spend${ui.acc === 'all' ? '' : ' · ' + esc(accName(ui.acc))}</p>
+    <p class="hero-num ${freeNow < 0 ? 'neg' : ''}">${fmt(freeNow, 2)}</p>
+    <p class="hero-sub">${payLine}</p>
+    <div class="hero-meta">
+      <div><span>Cleared</span><b class="${cur < thr ? 'neg' : ''}">${fmt(cur, 0)}</b></div>
+      <div><span>Limit</span><button class="textlink" data-a="setthr">${fmt(thr, 0)}</button></div>
+      <div><span>${MONTHS[o.m]}</span><b>${fmt(eom, 0)}</b></div>
+    </div>
+    ${native ? `<p class="hero-sub">${esc(accName(ui.acc))} in its own currency ${native}</p>` : ''}
+  </section>
+  ${paceWarning(ids, fc, from) || warn}
+  ${banner}
+  <div class="tools"><button class="btn" data-a="screen" data-s="whatif">What-if</button><button class="btn" data-a="screen" data-s="alloc">Payday split</button></div>
   ${netWorthCard()}
   <div class="glass"><div class="cal-head"><button data-a="mprev" aria-label="Previous month">‹</button><div style="text-align:center"><b style="font-size:17px">${MONTHS[ui.m]} ${ui.y}</b><div class="small muted">Top: projected · smaller: free to spend (${disp()})</div></div><button data-a="mnext" aria-label="Next month">›</button></div>
   <div class="dow">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(d => `<div>${d}</div>`).join('')}</div><div class="grid">${cells}</div>
-  <div class="legend"><span><i style="background:#3ddc97"></i>Safe</span><span><i style="background:#ffc24b"></i>Near limit</span><span><i style="background:#ff5d7a"></i>Below limit</span><span><i class="dot i" style="display:inline-block;margin-right:4px"></i>Income</span><span><i class="dot e" style="display:inline-block;margin-right:4px"></i>Expense</span><span><i class="dot q" style="display:inline-block;margin-right:4px"></i>IOU due</span></div>
+  <div class="legend"><span><i style="background:var(--safe-ink)"></i>Safe</span><span><i style="background:var(--near-ink)"></i>Near limit</span><span><i style="background:var(--low-ink)"></i>Below limit</span><span><i class="dot i" style="display:inline-block;margin-right:4px"></i>Income</span><span><i class="dot e" style="display:inline-block;margin-right:4px"></i>Expense</span><span><i class="dot q" style="display:inline-block;margin-right:4px"></i>IOU due</span></div>
   ${(ui.y !== o.y || ui.m !== o.m) ? `<button class="btn sm block" style="margin-top:10px" data-a="gotoday">Back to today</button>` : ''}</div>`;
 }
 function netWorthCard() {
   const w = netWorth(), io = w.io;
-  return `<div class="glass"><div class="row between"><span class="muted small">Net worth</span><span class="small muted">accounts + crypto + IOUs</span></div><div class="bal" style="font-size:28px">${w.partial ? '~' : ''}${fmt(w.total, 0)}</div><div class="row wrap small"><span>🏦 ${fmt(w.acc, 0)}</span>${w.held ? `<button class="chip" style="padding:3px 10px;font-size:12px" data-a="tab" data-tab="crypto">₿ ${fmt(w.cr, 0)}</button>` : ''}<span>🤝 ${io < 0 ? '−' : '+'}${fmt(Math.abs(io), 0)}</span></div></div>`;
+  return `<div class="glass"><div class="row between"><span class="muted small">Net worth</span><span class="small muted">Accounts, crypto, IOUs</span></div><div class="bal">${w.partial ? '~' : ''}${fmt(w.total, 0)}</div><div class="row wrap small"><span>Accounts ${fmt(w.acc, 0)}</span>${w.held ? `<button class="chip" data-a="tab" data-tab="crypto">Crypto ${fmt(w.cr, 0)}</button>` : ''}<span>IOUs ${io < 0 ? '−' : '+'}${fmt(Math.abs(io), 0)}</span></div></div>`;
+}
+function paceWarning(ids, fc, from) {
+  const t = todayN(), pay = fc.payday(t);
+  if (pay == null) return '';
+  const pace = spendingPace(state.tx, {
+    today: t, days: 14, accountIds: ids,
+    amountOf: tx => conv((+tx.amount || 0) + (+tx.fee || 0), txCur(tx))
+  });
+  const result = projectPace({ balance: fc.balance, from, today: t, payday: pay, pacePerDay: pace.perDay, buffer: getThr() });
+  if (!result.alert) return '';
+  const text = paceAlertCopy(result, n => fmt(n));
+  const paceLine = pace.perDay >= 0.5
+    ? `Unscheduled spending is about ${fmt(pace.perDay)} a day, on top of bills already on the calendar.`
+    : 'That comes from bills already on the calendar. The last two weeks have no extra daily spend.';
+  return `<div class="warn amber pace"><div><b>${esc(text)}.</b><div class="small">Runs out ${fmtDate(result.runsOut.day)}. ${paceLine} The limit is ${fmt(getThr())}.</div></div></div>`;
 }
 function nextIncomeText(ids, t) { const e = eventsIn(t + 1, t + 60, ids).find(e => e.t.type === 'income'); return e ? `Next income: ${fmt(conv(e.t.amount, txCur(e.t)))} ${rel(e.n)}.` : ''; }
 
 function itemRow(e, opts = {}) {
   const t = e.t, c = CATS[t.cat];
   const sub = t.remit ? `To ${esc(t.remit.to)} · ${esc(t.remit.method)}${t.fee ? ' · fee ' + fmt(t.fee, undefined, txCur(t)) : ''}` : `${c.l} · ${esc(accName(t.acc))}`;
-  return `<div class="item"><div class="ei">${c.e}</div><div class="grow"><div class="t">${esc(titleOf(t))}</div><div class="s">${sub}${t.rec ? ' · 🔁 ' + FREQ[t.rec.freq] : ''}${t.demo ? ' · demo' : ''}${opts.date ? ' · ' + fmtDate(e.n) : ''}</div></div>${amtHtml(t)}${opts.edit ? `<button class="iconbtn" data-a="edit" data-id="${t.id}" data-n="${e.n}" aria-label="Edit">✎</button><button class="iconbtn" data-a="del" data-id="${t.id}" data-n="${e.n}" aria-label="Delete">🗑</button>` : ''}</div>`;
+  return `<div class="item"><div class="ei">${esc(c.l.slice(0, 1))}</div><div class="grow"><div class="t">${esc(titleOf(t))}</div><div class="s">${sub}${t.rec ? ' · ' + FREQ[t.rec.freq] : ''}${t.demo ? ' · sample' : ''}${opts.date ? ' · ' + fmtDate(e.n) : ''}</div></div>${amtHtml(t)}${opts.edit ? `<button class="iconbtn" data-a="edit" data-id="${t.id}" data-n="${e.n}" aria-label="Edit">Edit</button><button class="iconbtn" data-a="del" data-id="${t.id}" data-n="${e.n}" aria-label="Delete">Del</button>` : ''}</div>`;
 }
 function iouDueRow(i) {
   return `<div class="item"><div class="ei">🤝</div><div class="grow"><div class="t">${i.dir === 'owed' ? esc(i.who) + ' owes you' : 'You owe ' + esc(i.who)}</div><div class="s">IOU due · remaining ${fmtBoth(remaining(i), i.cur)}</div></div><button class="btn sm" data-a="pay" data-id="${i.id}">Record payment</button></div>`;
@@ -263,9 +340,9 @@ function openUpcoming() {
 
 /* ---------- ADD / EDIT ---------- */
 let fctx = {};
-const curOpts = sel => CURS.map(c => `<option ${c === sel ? 'selected' : ''}>${c}</option>`).join('');
+const curOpts = sel => currencyList().map(c => `<option ${c === sel ? 'selected' : ''}>${c}</option>`).join('');
 const FREQ_SHORT = { monthly: 'Monthly', biweekly: 'Every 2 weeks', weekly: 'Weekly' };
-function catGrid(type, sel) { return catsOf(type).filter(k => k !== 'remit' || sel === 'remit').map(k => `<button type="button" class="${k === sel ? 'on' : ''}" data-a="pickcat" data-k="${k}"><span>${CATS[k].e}</span>${CATS[k].l}</button>`).join(''); }
+function catGrid(type, sel) { return catsOf(type).filter(k => k !== 'remit' || sel === 'remit').map(k => `<button type="button" class="${k === sel ? 'on' : ''}" data-a="pickcat" data-k="${k}">${esc(CATS[k].l)}</button>`).join(''); }
 function beginEdit(id, n) { fctx = {}; openTx({ id, n }); }
 function openScope(mode, t, occ) {
   const today = todayN(), past = !(occ >= today);
@@ -410,7 +487,7 @@ function donut(byCat, total) {
   const R = 58, C = 2 * Math.PI * R; let off = 0, segs = '';
   const ent = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
   for (const [k, v] of ent) { const len = v / total * C; segs += `<circle r="${R}" cx="80" cy="80" fill="none" stroke="${CATS[k].c}" stroke-width="26" stroke-dasharray="${len} ${C - len}" stroke-dashoffset="${-off}" transform="rotate(-90 80 80)"/>`; off += len; }
-  return `<svg viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="Spending by category"><circle r="${R}" cx="80" cy="80" fill="none" stroke="rgba(255,255,255,.1)" stroke-width="26"/>${segs}<text x="80" y="76" text-anchor="middle" fill="#b9b0dc" font-size="11">Spent</text><text x="80" y="95" text-anchor="middle" fill="#fff" font-size="16" font-weight="800">${short(total)}</text></svg>`;
+  return `<svg viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="Spending by category"><circle r="${R}" cx="80" cy="80" fill="none" stroke="currentColor" stroke-opacity=".2" stroke-width="26"/>${segs}<text x="80" y="76" text-anchor="middle" fill="currentColor" font-size="11">Spent</text><text x="80" y="95" text-anchor="middle" fill="currentColor" font-size="16" font-weight="800">${short(total)}</text></svg>`;
 }
 function viewReports() {
   const ids = curIds(), tt = monthTotals(ids, ui.ry, ui.rm), now = ymd(todayN());
@@ -419,7 +496,7 @@ function viewReports() {
   const mx = Math.max(1, ...months.flatMap(m => [m.income, m.spend])), W = 340, H = 170, bw = 18, gap = (W - 6 * bw * 2) / 7; let bars = '';
   months.forEach((m, i) => {
     const x = gap + i * (bw * 2 + gap), hI = m.income / mx * 110, hE = m.spend / mx * 110, fut = m.y * 12 + m.m > now.y * 12 + now.m;
-    bars += `<g opacity="${fut ? .6 : 1}"><rect x="${x}" y="${130 - hI}" width="${bw}" height="${hI}" rx="5" fill="#3ddc97"/><rect x="${x + bw + 2}" y="${130 - hE}" width="${bw}" height="${hE}" rx="5" fill="#ff4fb3"/><text x="${x + bw}" y="148" text-anchor="middle" fill="#b9b0dc" font-size="11">${MONTHS[m.m].slice(0, 3)}</text>${m.income || m.spend ? `<text x="${x + bw - 1}" y="${126 - Math.max(hI, hE)}" text-anchor="middle" fill="#fff" font-size="9">${short(Math.max(m.income, m.spend))}</text>` : ''}</g>`;
+    bars += `<g opacity="${fut ? .6 : 1}"><rect x="${x}" y="${130 - hI}" width="${bw}" height="${hI}" rx="5" fill="#1f6b4a"/><rect x="${x + bw + 2}" y="${130 - hE}" width="${bw}" height="${hE}" rx="5" fill="#8a6232"/><text x="${x + bw}" y="148" text-anchor="middle" fill="currentColor" font-size="11">${MONTHS[m.m].slice(0, 3)}</text>${m.income || m.spend ? `<text x="${x + bw - 1}" y="${126 - Math.max(hI, hE)}" text-anchor="middle" fill="currentColor" font-size="9">${short(Math.max(m.income, m.spend))}</text>` : ''}</g>`;
   });
   const net = tt.income - tt.spend - tt.saved;
   return `<div class="glass tight"><div class="cal-head" style="margin:0"><button data-a="rprev">‹</button><div style="text-align:center"><b>${MONTHS[ui.rm]} ${ui.ry}</b><div class="small muted">${ui.acc === 'all' ? 'All accounts' : esc(accName(ui.acc))} · incl. planned items</div></div><button data-a="rnext">›</button></div></div>
@@ -607,7 +684,7 @@ function ioNets() {
   return [...g.values()].map(e => ({ ...e, net: Math.round(e.net * 100) / 100 })).sort((a, b) => Math.abs(b.net) - Math.abs(a.net));
 }
 function viewPeople() {
-  const seg = `<div class="seg sm" style="margin-bottom:12px"><button class="${ui.ptab === 'family' ? 'on' : ''}" data-a="ptab" data-k="family">👨‍👩‍👦 Family support</button><button class="${ui.ptab === 'iou' ? 'on' : ''}" data-a="ptab" data-k="iou">🤝 Borrow & lend</button></div>`;
+  const seg = `<div class="seg sm" style="margin-bottom:16px"><button class="${ui.ptab === 'family' ? 'on' : ''}" data-a="ptab" data-k="family">Family</button><button class="${ui.ptab === 'iou' ? 'on' : ''}" data-a="ptab" data-k="iou">Borrow and lend</button></div>`;
   return seg + (ui.ptab === 'family' ? viewFamily() : viewIou());
 }
 function viewFamily() {
@@ -620,7 +697,7 @@ function viewFamily() {
   const table = rows.length ? `<div class="glass"><h2>Totals per person (${disp()})</h2><div class="ptable"><div class="ph"><span>Person</span><span>This month</span><span>${o.y}</span><span>Fees ${o.y}</span></div>${rows.map(r => `<div><span><b style="color:${pColor(r.p)}">●</b> ${esc(r.p)}</span><span>${fmt(r.m)}</span><span>${fmt(r.y)}</span><span class="muted">${fmt(r.fee)}</span></div>`).join('')}</div><div class="small muted" style="margin-top:6px">Includes fees. Counts only money already sent (up to today).</div></div>` : '';
   const months = []; for (let i = -5; i <= 0; i++) { const k = o.y * 12 + o.m + i, y = Math.floor(k / 12), m = k % 12, by = {}; rd.filter(r => inMonth(r, y, m)).forEach(r => by[r.to] = (by[r.to] || 0) + r.tot); months.push({ y, m, by, tot: Object.values(by).reduce((a, b) => a + b, 0) }); }
   const mx = Math.max(1, ...months.map(m => m.tot)), W = 340, bw = 36, gap = (W - 6 * bw) / 7; let bars = '';
-  months.forEach((m, i) => { const x = gap + i * (bw + gap); let y0 = 120; for (const [p, v] of Object.entries(m.by)) { const h = v / mx * 95; y0 -= h; bars += `<rect x="${x}" y="${y0}" width="${bw}" height="${Math.max(h, 1)}" rx="4" fill="${pColor(p)}"/>`; } bars += `<text x="${x + bw / 2}" y="138" text-anchor="middle" fill="#b9b0dc" font-size="11">${MONTHS[m.m].slice(0, 3)}</text>${m.tot ? `<text x="${x + bw / 2}" y="${y0 - 4}" text-anchor="middle" fill="#fff" font-size="9">${short(m.tot)}</text>` : ''}`; });
+  months.forEach((m, i) => { const x = gap + i * (bw + gap); let y0 = 120; for (const [p, v] of Object.entries(m.by)) { const h = v / mx * 95; y0 -= h; bars += `<rect x="${x}" y="${y0}" width="${bw}" height="${Math.max(h, 1)}" rx="4" fill="${pColor(p)}"/>`; } bars += `<text x="${x + bw / 2}" y="138" text-anchor="middle" fill="currentColor" font-size="11">${MONTHS[m.m].slice(0, 3)}</text>${m.tot ? `<text x="${x + bw / 2}" y="${y0 - 4}" text-anchor="middle" fill="currentColor" font-size="9">${short(m.tot)}</text>` : ''}`; });
   const chart = `<div class="glass"><h2>Sent per month</h2><svg viewBox="0 0 ${W} 148" width="100%" role="img" aria-label="Money sent to family by month">${bars}</svg><div class="legend">${[...new Set(rd.map(r => r.to))].map(p => `<span><i style="background:${pColor(p)}"></i>${esc(p)}</span>`).join('') || '<span>No remittances yet</span>'}</div></div>`;
   const up = eventsIn(t + 1, t + 60, null).filter(e => e.t.cat === 'remit' && (f === 'all' || (e.t.remit && e.t.remit.to === f))).slice(0, 5);
   const upc = up.length ? `<div class="glass"><h2>Scheduled next</h2>${up.map(e => itemRow(e, { date: true })).join('')}</div>` : '';
@@ -665,18 +742,32 @@ function openPeople() {
 let swState = 'checking…', deferredInstall = null;
 const todayISO = () => fd(todayN());
 function viewSettings() {
-  const s = state.settings, maskKey = ai.key ? '•••• ' + ai.key.slice(-4) : 'not set', stale = s.ratesUpdated && (todayN() - pd(s.ratesUpdated)) > 30;
-  const rrow = c => `<div class="row" style="margin:6px 0"><span style="width:62px" class="muted">1 USD =</span><input id="rate_${c}" data-ch="rate" data-c="${c}" inputmode="decimal" class="grow" value="${s.rates[c]}" aria-label="Rate for ${c}"><b style="width:44px">${c}</b></div><div class="small ${s.ratesCustom[c] ? 'pos' : 'muted'}" style="margin:-2px 0 4px 70px">${s.ratesCustom[c] ? 'your rate' : c === 'MMK' ? 'default estimate, please set your real rate' : 'default estimate, editable'}</div>`;
-  return `${state.meta.demo ? `<div class="demo"><span>🧪 Demo data is loaded.</span><button class="btn sm danger" data-a="cleardemo">Clear demo data</button></div>` : ''}
-  <div class="glass"><h2>Display & limits</h2><label class="f">Show everything in</label><select id="setCur" data-ch="cur">${CURS.map(c => `<option ${c === s.currency ? 'selected' : ''}>${c}</option>`).join('')}</select>
-  <label class="f">Low-balance limit (${s.currency})</label><input id="setThr" data-ch="thr" inputmode="decimal" value="${Math.round(getThr() * 100) / 100}"><div class="small muted" style="margin-top:6px">Days turn amber within 25% above this, and red below it.</div></div>
-  <div class="glass"><h2>💱 Exchange rates (your own)</h2><div class="small muted" style="margin-bottom:6px">No internet needed. Balances, bills, remittances, IOUs and goals in other currencies convert to ${s.currency} with these rates. Myanmar kyat moves a lot, so set the rate you really get.</div>${RATE_CURS.map(rrow).join('')}
-  <div class="small ${stale ? 'neg' : 'muted'}" style="margin-top:6px">${s.ratesUpdated ? `Last updated ${fmtDay(s.ratesUpdated)}${stale ? ' — over 30 days old, check your rates' : ''}` : 'Not updated yet — using built-in estimates'}</div>
-  <div class="small" style="margin-top:4px" id="convEx">${s.currency !== 'MMK' ? `1,000,000 MMK ≈ ${fmt(conv(1e6, 'MMK'))}` : `100 USD ≈ ${fmt(conv(100, 'USD'), undefined, 'MMK')}`}</div>
-  <button class="btn sm" style="margin-top:10px" data-a="resetrates">Reset to defaults</button></div>
-  <div class="glass"><h2>Accounts</h2>${state.accounts.map(a => { const d = series([a.id], todayN(), todayN())[0]; return `<div class="item"><div class="ei">🏦</div><div class="grow"><div class="t">${esc(a.name)} <span class="muted small">${a.cur}</span></div><div class="s">Balance now ${a.cur !== s.currency ? fmt(conv(d, s.currency, a.cur), undefined, a.cur) + ' ≈ ' : ''}${fmt(d, 2)}</div></div><button class="iconbtn" data-a="acct" data-id="${a.id}">✎</button></div>`; }).join('')}<button class="btn block" style="margin-top:10px" data-a="acct">+ Add account</button></div>
-  <div class="glass"><h2>🤖 AI coach (bring your own key)</h2>
-  <div class="warn amber" style="margin:0 0 8px">🔒 <div>Your key is stored <b>only on this phone</b> (browser storage). It is sent only to the AI address below. It is never put in backups. Use a key with a spending limit.</div></div>
+  const s = state.settings, maskKey = ai.key ? '•••• ' + ai.key.slice(-4) : 'not set';
+  const stale = s.ratesUpdated && (todayN() - pd(s.ratesUpdated)) > 7;
+  const theme = s.theme || 'system';
+  const codes = currencyList().filter(c => c !== 'USD');
+  const rrow = c => {
+    const live = s.ratesLive && s.ratesLive[c];
+    const label = s.ratesCustom[c] ? 'Manual rate. Kept when you refresh.' + (live ? ' Official ' + Number(live).toLocaleString('en-US') + '.' : '') : (s.ratesUpdated ? 'Live rate' : 'Built-in estimate');
+    const note = c === 'MMK' && !s.ratesCustom[c] ? ' The street rate often differs. Type the rate you actually get.' : '';
+    return `<div class="row" style="margin:8px 0"><span style="width:72px" class="muted">1 USD =</span><input id="rate_${c}" data-ch="rate" data-c="${c}" inputmode="decimal" class="grow" value="${s.rates[c] != null ? s.rates[c] : ''}" aria-label="Rate for ${c}"><b style="width:44px">${c}</b></div><div class="small muted">${label}${note}</div>`;
+  };
+  const snaps = (ls.get(SNAPKEY, []) || []).slice().reverse();
+  const snapHtml = snaps.length ? snaps.map(sn => `<button type="button" class="btn sm" data-a="snap" data-at="${sn.at}">Restore ${esc(new Date(sn.at).toLocaleString())}</button>`).join(' ') : '<p class="small muted">Snapshots appear after the next save.</p>';
+  return `${state.meta.demo ? `<div class="demo"><span>Sample figures are loaded.</span><button class="btn sm" data-a="cleardemo">Clear sample</button></div>` : ''}
+  <div class="glass"><h2>Display</h2>
+  <label class="f">Appearance</label><div class="seg"><button type="button" data-a="theme" data-t="system" class="${theme === 'system' ? 'on' : ''}">System</button><button type="button" data-a="theme" data-t="light" class="${theme === 'light' ? 'on' : ''}">Light</button><button type="button" data-a="theme" data-t="dark" class="${theme === 'dark' ? 'on' : ''}">Dark</button></div>
+  <label class="f">Show everything in</label><select id="setCur" data-ch="cur">${currencyList().map(c => `<option ${c === s.currency ? 'selected' : ''}>${c}</option>`).join('')}</select>
+  <label class="f">Low-balance limit (${esc(s.currency)})</label><input id="setThr" data-ch="thr" inputmode="decimal" value="${Math.round(getThr() * 100) / 100}"><div class="small muted" style="margin-top:8px">The payday alert and the calendar use this buffer. Days go warm within 25% above it, and red below it.</div></div>
+  <div class="glass"><h2>Exchange rates</h2><p class="small muted">Totals use ${esc(s.currency)}. Each account and each entry can use its own currency. Rates are cached on this phone. A manual rate is not overwritten by a refresh — useful when the kyat street rate is far from the official one.</p>${codes.map(rrow).join('')}
+  <p class="small ${stale ? 'neg' : 'muted'}" style="margin-top:8px">${s.ratesUpdated ? `Rates as of ${fmtDay(s.ratesUpdated)}${stale ? ' · older than a week' : ''}` : 'Using built-in estimates until a refresh succeeds.'}</p>
+  <p class="small" id="convEx">${s.currency !== 'MMK' ? `1,000,000 MMK ≈ ${fmt(conv(1e6, 'MMK'))}` : `100 USD ≈ ${fmt(conv(100, 'USD'), undefined, 'MMK')}`}</p>
+  <div class="row wrap" style="margin-top:8px"><button class="btn sm" data-a="refreshrates">Refresh live rates</button><button class="btn sm" data-a="resetrates">Reset rates</button><button class="btn sm" data-a="addcur">Add currency</button></div></div>
+  ${typeof syncSectionHtml === 'function' ? syncSectionHtml() : ''}
+  <div class="glass"><h2>Local snapshots</h2><p class="small muted">The last three saves stay on this phone. A damaged save is restored from these automatically. You can also pick one here.</p><div class="row wrap" style="margin-top:8px">${snapHtml}</div></div>
+  <div class="glass"><h2>Accounts</h2>${state.accounts.map(a => { const d = series([a.id], todayN(), todayN())[0]; return `<div class="item"><div class="ei">${esc((a.cur || '?').slice(0, 1))}</div><div class="grow"><div class="t">${esc(a.name)} <span class="muted small">${esc(a.cur || '')}</span></div><div class="s">Balance now ${a.cur !== s.currency ? fmt(conv(d, s.currency, a.cur), undefined, a.cur) + ' ≈ ' : ''}${fmt(d, 2)}</div></div><button class="iconbtn" data-a="acct" data-id="${a.id}" aria-label="Edit account">Edit</button></div>`; }).join('')}<button class="btn block" style="margin-top:8px" data-a="acct">Add account</button></div>
+  <div class="glass"><h2>AI coach</h2>
+  <div class="warn amber"><div>The key stays <b>only on this phone</b>. It is sent only to the address below, and never put in a backup.</div></div>
   <form id="aiForm"><label class="f">Provider</label><select name="provider" id="aiProv" data-ch="prov"><option value="xai" ${ai.provider === 'xai' ? 'selected' : ''}>xAI Grok (api.x.ai)</option><option value="custom" ${ai.provider === 'custom' ? 'selected' : ''}>Custom OpenAI-compatible</option></select>
   <div id="baseRow" ${ai.provider === 'xai' ? 'hidden' : ''}><label class="f">Base URL</label><input name="baseUrl" placeholder="https://api.openai.com/v1" value="${esc(ai.baseUrl)}"></div>
   <label class="f">Model name</label><input name="model" value="${esc(ai.model)}" placeholder="grok-4.7"><label class="f">API key (${maskKey})</label><input name="key" type="password" autocomplete="off" placeholder="${ai.key ? 'Leave blank to keep the saved key' : 'Paste your key'}">
@@ -684,7 +775,7 @@ function viewSettings() {
   <div class="row" style="margin-top:12px"><button class="btn primary grow" type="submit">Save AI settings</button><button type="button" class="btn" data-a="testai">Test</button></div>${ai.key ? `<button type="button" class="btn danger sm" style="margin-top:10px" data-a="rmkey">Remove saved key</button>` : ''}</form>
   <div class="disc">Sends monthly totals, categories, balances, goals, family-support totals by recipient label and net IOU amounts. Never your notes, IOU names or the key. Not financial advice.</div></div>
   <div class="glass"><h2>Backup &amp; import</h2><div class="row wrap"><button class="btn grow" data-a="expjson">Save backup</button><button class="btn grow" data-a="impjson">Restore backup</button><button class="btn grow" data-a="expcsv">Export CSV</button><button class="btn grow" data-a="screen" data-s="csv">Import bank CSV</button></div><input type="file" id="impFile" accept="application/json,.json" hidden><div class="small muted" style="margin-top:6px">A backup holds accounts, items, remittances, borrow records, goals, crypto and your exchange rates. It never includes the API key. Restore can merge with this phone or replace it.</div>${state.meta.lastBackup ? `<div class="small muted">Last backup ${fmtDay(state.meta.lastBackup)}</div>` : '<div class="small muted">No backup saved from this phone yet.</div>'}</div>
-  <div class="glass"><h2>App</h2><div class="small muted">Offline status: <b id="swState">${esc(swState)}</b> · ${esc(APP.name)} · version 6</div>${deferredInstall ? `<button class="btn primary block" style="margin-top:10px" data-a="install">Install app</button>` : `<div class="small muted" style="margin-top:6px">To install: Chrome menu ⋮ → Add to Home screen / Install app.</div>`}</div>
+  <div class="glass"><h2>App</h2><div class="small muted">Offline status: <b id="swState">${esc(swState)}</b> · ${esc(APP.name)} · cache ${esc(appCacheName())}</div>${deferredInstall ? `<button class="btn primary block" style="margin-top:8px" data-a="install">Install app</button>` : `<div class="small muted" style="margin-top:8px">To install: browser menu, then Add to Home screen.</div>`}</div>
   <div class="glass"><h2>Danger zone</h2><button class="btn danger block" data-a="clearall">Clear all my data</button></div>`;
 }
 function openAcct(id) {
@@ -748,7 +839,21 @@ const A = {
   deliou: async d => { if (await ask('Delete this record and its payments?', 'Delete')) { state.ious = state.ious.filter(i => i.id !== d.id); changed(); } },
   acct: d => openAcct(d.id),
   delacct: async d => { if (await ask('Delete this account and all its bills and income?', 'Delete')) { state.accounts = state.accounts.filter(a => a.id !== d.id); state.tx = state.tx.filter(t => t.acc !== d.id); if (ui.acc === d.id) ui.acc = 'all'; changed(); } },
-  resetrates: async () => { if (await ask('Reset all exchange rates to the built-in estimates?', 'Reset')) { state.settings.rates = { ...DEFAULT_RATES }; state.settings.ratesCustom = {}; state.settings.ratesUpdated = null; save(); render(); toast('Rates reset'); } },
+  resetrates: async () => { if (await ask('Reset exchange rates to the built-in estimates? Manual rates are cleared.', 'Reset')) { state.settings.rates = { ...DEFAULT_RATES }; state.settings.ratesCustom = {}; state.settings.ratesUpdated = null; state.settings.ratesLive = null; save(); render(); toast('Rates reset'); } },
+  refreshrates: () => refreshRates(true),
+  addcur: () => sheet(`<form id="curForm"><h2>Add a currency</h2><p class="muted small">Three letters, such as THB. Totals still show in ${esc(disp())}. A refresh fills the rate when the feed has it.</p><input name="code" maxlength="3" autocapitalize="characters" required><button class="btn primary block" style="margin-top:16px" type="submit">Add</button></form>`),
+  theme: d => { applyTheme(d.t); save(); render(); },
+  snap: async d => {
+    const hit = (ls.get(SNAPKEY, []) || []).find(s => String(s.at) === String(d.at));
+    if (!hit) return;
+    if (!await ask('Replace what is on this phone with that snapshot?', 'Restore')) return;
+    const repaired = repairBudget(hit.data);
+    if (!repaired.ok) return toast('That snapshot could not be read');
+    state = migrate(repaired.state);
+    save();
+    toast('Snapshot restored');
+    render();
+  },
   testai: testAI,
   rmkey: async () => { if (await ask('Remove your saved API key from this phone?', 'Remove')) { ai.key = ''; saveAI(); render(); toast('Key removed'); } },
   expjson: () => { state.meta.lastBackup = todayISO(); delete state.meta.backupSnooze; save(); const { settings, accounts, tx, goals, ious, people, crypto } = state; download(`${appSlug()}-backup-${todayISO()}.json`, JSON.stringify({ app: appSlug(), name: APP.name, v: 3, exported: new Date().toISOString(), data: { settings, accounts, tx, goals, ious, people, crypto } }, null, 1), 'application/json'); toast('Backup saved (no API key inside)'); render(); },
@@ -776,7 +881,7 @@ function openBackupChoice(v) {
     <div class="row"><button class="btn primary grow" data-a="impmerge">Merge</button><button class="btn danger grow" data-a="impreplace">Replace</button></div>
     <button class="btn block" style="margin-top:8px" data-a="closeall">Cancel</button>`);
 }
-Object.assign(A, CRYPTO_ACTIONS, TOOL_ACTIONS);
+Object.assign(A, CRYPTO_ACTIONS, TOOL_ACTIONS, (typeof SYNC_ACTIONS === 'undefined' ? {} : SYNC_ACTIONS));
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-a]'); if (!el) return; const a = el.dataset.a;
   if (a === 'closebg') { if (e.target === el) closeAll(); return; }
@@ -813,6 +918,12 @@ document.addEventListener('submit', e => {
     const bal = num(v.get('bal')); if (!isFinite(bal)) return toast('Enter a balance'); const ncur = v.get('cur');
     if (f.dataset.id) { const a = state.accounts.find(x => x.id === f.dataset.id), now = series([a.id], todayN(), todayN())[0], D = now - conv(a.opening, a.cur); a.name = v.get('name').trim(); a.cur = ncur; a.opening = bal - conv(D, disp(), ncur); delete a.demo; }
     else state.accounts.push({ id: uid(), name: v.get('name').trim(), cur: ncur, opening: bal, openingDate: todayISO() });
+    changed();
+  } else if (f.id === 'curForm') {
+    const code = String(v.get('code') || '').trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(code)) return toast('Use three letters');
+    state.settings.extraCurrencies = state.settings.extraCurrencies || [];
+    if (currencyCodes([]).indexOf(code) < 0 && state.settings.extraCurrencies.indexOf(code) < 0) state.settings.extraCurrencies.push(code);
     changed();
   } else if (f.id === 'aiForm') {
     ai.provider = v.get('provider'); ai.baseUrl = (v.get('baseUrl') || '').trim(); ai.model = (v.get('model') || '').trim() || (ai.provider === 'xai' ? 'grok-4.7' : ''); ai.profile = (v.get('profile') || '').trim();
@@ -878,13 +989,78 @@ function netBadge() { $('#netbadge').hidden = navigator.onLine; }
 addEventListener('online', netBadge); addEventListener('offline', netBadge);
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (ui.tab === 'settings') render(); });
 function setSw(s) { swState = s; window.__swState = s; const el = $('#swState'); if (el) el.textContent = s; }
+function applyTheme(theme) {
+  const t = theme === 'light' || theme === 'dark' ? theme : 'system';
+  if (t === 'system') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', t);
+  try { localStorage.setItem(THEMEKEY, t === 'system' ? '' : t); } catch (e) {}
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    const dark = t === 'dark' || (t === 'system' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+    meta.content = dark ? '#12110f' : '#f3efe6';
+  }
+  if (state && state.settings) state.settings.theme = t;
+}
+function requestPersist() {
+  try {
+    if (!navigator.storage || !navigator.storage.persist) return;
+    const check = navigator.storage.persisted ? navigator.storage.persisted() : Promise.resolve(false);
+    Promise.resolve(check).then(on => { if (!on) return navigator.storage.persist(); }).catch(() => {});
+  } catch (e) {}
+}
+function ratesAreStale() {
+  const stamp = state.settings.ratesUpdated;
+  if (!stamp) return true;
+  const n = pd(stamp);
+  return !isFinite(n) || todayN() - n >= 1;
+}
+async function refreshRates(manual) {
+  if (!navigator.onLine) { if (manual) toast('Offline. Showing saved rates.'); return; }
+  try {
+    const res = await fetch('https://open.er-api.com/v6/latest/USD');
+    if (!res.ok) throw new Error('status');
+    const parsed = parseOpenEr(await res.json());
+    if (!parsed.ok) throw new Error(parsed.error || 'rates');
+    state.settings.ratesLive = parsed.rates;
+    state.settings.rates = mergeLiveRates(state.settings.rates, parsed.rates, state.settings.ratesCustom);
+    state.settings.ratesUpdated = parsed.asOf || todayISO();
+    save();
+    render();
+    if (manual) toast('Rates updated' + (state.settings.ratesUpdated ? '. As of ' + fmtDay(state.settings.ratesUpdated) : ''));
+  } catch (e) {
+    if (manual) toast('Could not refresh rates. Saved rates still apply.');
+  }
+}
+let swReg = null;
+function showUpdateBanner(on) { const b = $('#updateBanner'); if (b) b.hidden = !on; }
 if ('serviceWorker' in navigator) {
+  let hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) location.reload(); });
+  const watch = worker => {
+    if (!worker) return;
+    worker.addEventListener('statechange', () => {
+      if (worker.state === 'installed') {
+        if (navigator.serviceWorker.controller) showUpdateBanner(true);
+        else worker.postMessage({ type: 'SKIP_WAITING' });
+      }
+      if (worker.state === 'activated') setSw('Ready offline');
+    });
+  };
   addEventListener('load', () => navigator.serviceWorker.register('sw.js').then(reg => {
-    const done = () => setSw('Offline ready ✓');
-    if (reg.active && navigator.serviceWorker.controller) done();
-    else { const w = reg.installing || reg.waiting || reg.active; if (w) w.addEventListener('statechange', () => { if (w.state === 'activated') done(); }); if (reg.active && w === reg.active) done(); }
+    swReg = reg;
+    if (reg.waiting && navigator.serviceWorker.controller) showUpdateBanner(true);
+    if (reg.installing) watch(reg.installing);
+    reg.addEventListener('updatefound', () => watch(reg.installing));
+    if (reg.active) setSw('Ready offline');
   }).catch(() => setSw('Not available in this browser')));
+  const banner = $('#updateBanner');
+  if (banner) banner.addEventListener('click', () => {
+    const waiting = swReg && swReg.waiting;
+    if (waiting) waiting.postMessage({ type: 'SKIP_WAITING' });
+    else location.reload();
+  });
 } else setSw('Not supported');
-load(); render(); netBadge(); autoRefresh();
-addEventListener('online', () => { netBadge(); autoRefresh(); });
+load(); render(); netBadge(); autoRefresh(); requestPersist();
+if (navigator.onLine && ratesAreStale()) refreshRates(false);
+addEventListener('online', () => { netBadge(); autoRefresh(); if (ratesAreStale()) refreshRates(false); });
 window.__bp = { get state() { return state; }, series, forecast, eventsIn, occurrences, insights, buildSummary, fd, pd, todayN, conv, remitData, ioNets, remaining, APP, render };
